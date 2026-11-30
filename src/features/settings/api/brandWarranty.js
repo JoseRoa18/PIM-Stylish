@@ -1,6 +1,12 @@
 import { supabase } from '@/lib/supabase';
 import { getAppSetting, saveAppSetting } from './appSettings';
-import { DOCS_BUCKET, deleteStorageObjectsIfUnreferenced } from '@/features/media/api/media';
+import {
+  DOCS_BUCKET,
+  DOCUMENT_CACHE_SECONDS,
+  deleteStorageObjectsIfUnreferenced,
+  replaceableObject,
+  versionedUrl,
+} from '@/features/media/api/media';
 import { logActivity } from '@/features/activity/api/activityLog';
 import { BRANDS } from '@/features/products/lib/brands';
 
@@ -33,6 +39,17 @@ export async function countBrandProducts(brand) {
   return count ?? 0;
 }
 
+/** The warranty rows of the brand's products: [{ id, sku, storage_path }]. */
+async function warrantyRows(brand) {
+  const { data, error } = await supabase
+    .from('product_media')
+    .select('id, sku, storage_path, products!inner(brand)')
+    .eq('document_type', 'warranty_file')
+    .ilike('products.brand', brand);
+  if (error) throw error;
+  return data ?? [];
+}
+
 /**
  * Upload a brand's general warranty and put it on every product of the
  * brand, replacing their current warranty file. Old files are deleted once
@@ -44,21 +61,29 @@ export async function setBrandWarranty(brand, file, { task = null } = {}) {
   if (!/\.pdf$/i.test(file.name)) throw new Error(`${file.name} is not a PDF.`);
 
   const STEPS = 5;
+  const current = await getBrandWarranties();
+  // The brand's warranty keeps its link when it is replaced (user,
+  // 2026-11-30, as every document: see uploadDocumentFile): the new PDF is
+  // written over the brand's own file, and the link takes a new version mark.
+  // Only that file — one the brand's products alone link.
+  const held = brandWarrantyFor(current, brand);
+  const kept = held
+    ? await replaceableObject([{ id: 'setting', storage_path: held.storage_path }], file.name, { linkedBy: await warrantyRows(brand) })
+    : null;
   const rand = Math.random().toString(36).slice(2, 8);
-  const path = `_warranty/${brand.toLowerCase()}-warranty-${rand}.pdf`;
+  const path = kept?.path ?? `_warranty/${brand.toLowerCase()}-warranty-${rand}.pdf`;
   task?.count(0, STEPS, `Uploading ${file.name}…`);
   const { error: upErr } = await supabase.storage.from(DOCS_BUCKET).upload(path, file, {
-    cacheControl: '2592000',
-    upsert: false,
+    cacheControl: DOCUMENT_CACHE_SECONDS,
+    upsert: Boolean(kept),
     contentType: 'application/pdf',
   });
   if (upErr) throw new Error(`Upload failed for ${file.name}: ${upErr.message}`);
   const { data: pub } = supabase.storage.from(DOCS_BUCKET).getPublicUrl(path);
 
   task?.count(1, STEPS, 'Saving the setting…');
-  const current = await getBrandWarranties();
   const entry = {
-    storage_path: pub.publicUrl,
+    storage_path: kept ? versionedUrl(kept.base) : pub.publicUrl,
     file_name: file.name,
     file_size_bytes: file.size ?? null,
     mime_type: 'application/pdf',

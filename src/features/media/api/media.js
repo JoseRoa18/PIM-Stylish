@@ -181,16 +181,82 @@ export function isSupabaseStored(storagePath) {
   return typeof storagePath === 'string' && storagePath.includes(PUBLIC_MARKER);
 }
 
+/**
+ * A stored file's address without its version mark: the file itself. A
+ * document that was replaced in place keeps its address and carries `?v=…`
+ * after it (see uploadDocumentFile), so two links to one file can differ by
+ * that mark alone.
+ */
+export const storageBase = (url) => String(url ?? '').split(/[?#]/)[0];
+
+/** The same file under a new version mark: a link no cache has seen yet. */
+export const versionedUrl = (url) => `${storageBase(url)}?v=${Date.now().toString(36)}`;
+
 /** Parse a Supabase public URL into { bucket, path }, or null if not one. */
 function parseStorageObject(url) {
   if (!isSupabaseStored(url)) return null;
-  const rest = url.slice(url.indexOf(PUBLIC_MARKER) + PUBLIC_MARKER.length);
+  const base = storageBase(url);
+  const rest = base.slice(base.indexOf(PUBLIC_MARKER) + PUBLIC_MARKER.length);
   const slash = rest.indexOf('/');
   if (slash === -1) return null;
   return {
     bucket: rest.slice(0, slash),
     path: rest.slice(slash + 1).split('/').map(decodeURIComponent).join('/'),
   };
+}
+
+const extOf = (name) => (storageBase(name).match(/\.([a-z0-9]{1,8})$/i)?.[1] ?? '').toLowerCase();
+
+// Documents are served with an hour of cache (it was a month): a link written
+// before a replacement — on a marketplace, in an email — shows the new file
+// within the hour. The PIM's own links carry the version mark and are new at once.
+export const DOCUMENT_CACHE_SECONDS = '3600';
+
+/**
+ * Every product_media row that links the file at `base`, whatever its version
+ * mark: [{ id, sku, storage_path }]. Throws when the database cannot be read —
+ * a caller must never take "could not ask" for "nobody uses it".
+ */
+async function rowsLinking(base) {
+  const [exact, versioned] = await Promise.all([
+    supabase.from('product_media').select('id, sku, storage_path').eq('storage_path', base),
+    // `_` and `%` in an address match more than themselves here: checked below.
+    supabase.from('product_media').select('id, sku, storage_path').like('storage_path', `${base}?%`),
+  ]);
+  if (exact.error) throw exact.error;
+  if (versioned.error) throw versioned.error;
+  const seen = new Map();
+  for (const r of [...(exact.data ?? []), ...(versioned.data ?? [])]) {
+    if (storageBase(r.storage_path) === base) seen.set(r.id, r);
+  }
+  return [...seen.values()];
+}
+
+/**
+ * The stored file a replacement may be written over, so its link stays (user,
+ * 2026-11-30: "que el link no cambie"): { path, base }, or null when the new
+ * file must take an address of its own. `rows` are the slot's current rows.
+ *
+ * Only when it is safe: a file of ours in `bucket`, of the same kind as the
+ * new one (a .pdf link cannot open a .dxf), and linked by nothing but the rows
+ * being replaced — 79 of the 1,443 document files were shared more widely that
+ * day (several sinks, another family, another slot), and writing over one of
+ * those would change the other products' document without a word.
+ */
+export async function replaceableObject(rows, fileName, { bucket = DOCS_BUCKET, prefer = null, linkedBy = null } = {}) {
+  const ext = extOf(fileName);
+  // `linkedBy`: the rows that may link the file, when they are not `rows` themselves.
+  const mine = new Set((linkedBy ?? rows ?? []).map((r) => r.id));
+  const ordered = [...(rows ?? [])].sort((a, b) => Number(b.sku === prefer) - Number(a.sku === prefer));
+  for (const row of ordered) {
+    const obj = parseStorageObject(row.storage_path);
+    if (!obj || obj.bucket !== bucket || extOf(obj.path) !== ext) continue;
+    const base = storageBase(row.storage_path);
+    let linking;
+    try { linking = await rowsLinking(base); } catch { continue; }
+    if (linking.every((r) => mine.has(r.id))) return { path: obj.path, base };
+  }
+  return null;
 }
 
 /**
@@ -344,17 +410,30 @@ async function nextDisplayOrders(skus) {
  * deleting the file while a sibling still links it would break that sibling.
  */
 export async function deleteStorageObjectsIfUnreferenced(storagePaths) {
-  const stored = [...new Set((storagePaths ?? []).filter(isSupabaseStored))];
-  if (stored.length === 0) return;
+  // By the file, not by the link: a row may link the same file under another
+  // version mark (`?v=…`), and that is still a reference.
+  const bases = [...new Set((storagePaths ?? []).filter(isSupabaseStored).map(storageBase))];
+  if (bases.length === 0) return;
   const stillReferenced = new Set();
-  for (let i = 0; i < stored.length; i += 20) {
-    const { data } = await supabase
+  for (let i = 0; i < bases.length; i += 20) {
+    const batch = bases.slice(i, i + 20);
+    const { data, error } = await supabase
       .from('product_media')
       .select('storage_path')
-      .in('storage_path', stored.slice(i, i + 20));
-    for (const r of data ?? []) stillReferenced.add(r.storage_path);
+      .in('storage_path', batch);
+    // A check that could not be made keeps the files: never delete on a guess.
+    if (error) { for (const b of batch) stillReferenced.add(b); continue; }
+    for (const r of data ?? []) stillReferenced.add(storageBase(r.storage_path));
   }
-  await deleteStorageObjects(stored.filter((p) => !stillReferenced.has(p)));
+  for (const base of bases) {
+    if (stillReferenced.has(base)) continue;
+    try {
+      if ((await rowsLinking(base)).length) stillReferenced.add(base);
+    } catch {
+      stillReferenced.add(base);
+    }
+  }
+  await deleteStorageObjects(bases.filter((b) => !stillReferenced.has(b)));
 }
 
 /**
@@ -590,25 +669,35 @@ export async function bulkSetMediaLanguage(ids, language) {
  * rows with no language (they render in the English slot).
  */
 async function clearDocumentSlot(famSkus, documentType, language) {
+  const existing = await documentSlotRows(famSkus, documentType, language);
+  if (!existing.length) return;
+  await deleteMediaRows(existing);
+  await deleteStorageObjectsIfUnreferenced(existing.map((e) => e.storage_path));
+}
+
+/** The rows occupying a (type, language) slot across the family: [{ id, sku, storage_path }]. */
+async function documentSlotRows(famSkus, documentType, language) {
   let q = supabase
     .from('product_media')
-    .select('id, storage_path')
+    .select('id, sku, storage_path')
     .in('sku', famSkus)
     .eq('document_type', documentType);
   if (language === 'en') q = q.or('language.eq.en,language.is.null');
   else if (language) q = q.eq('language', language);
   else q = q.is('language', null);
 
-  const { data: existing, error } = await q;
+  const { data, error } = await q;
   if (error) throw error;
-  if (!existing?.length) return;
+  return data ?? [];
+}
 
-  const { error: delErr } = await supabase
+async function deleteMediaRows(rows) {
+  if (!rows.length) return;
+  const { error } = await supabase
     .from('product_media')
     .delete()
-    .in('id', existing.map((e) => e.id));
-  if (delErr) throw delErr;
-  await deleteStorageObjectsIfUnreferenced(existing.map((e) => e.storage_path));
+    .in('id', rows.map((r) => r.id));
+  if (error) throw error;
 }
 
 /**
@@ -618,19 +707,35 @@ async function clearDocumentSlot(famSkus, documentType, language) {
  * same (type, language) slot on any variant is replaced. `task` (optional
  * taskProgress reporter): the family and the slot 20%, the upload to 85%,
  * saving the rows the rest.
+ *
+ * **A replaced document keeps its link** (user, 2026-11-30: "que el link no
+ * cambie" — that day a replaced spec sheet's old file was deleted and every
+ * page that linked it answered "Object not found"). The new file is written
+ * over the slot's own file, so the address every store page, marketplace
+ * file or email holds still opens, and the row's link takes a new version
+ * mark after it (`…/file.pdf?v=…`): Storage's network keeps serving the OLD
+ * content of an address it has cached (seen that day: still the old file 45
+ * seconds after the overwrite, the new one at once under a mark it had never
+ * been asked for), so the mark is what makes the PIM's own link new at once.
+ * A file shared more widely than the slot, or of another kind than the new
+ * one, cannot be written over: the new file takes an address of its own and
+ * the old one goes once nothing links it (replaceableObject).
+ *
+ * The file goes up BEFORE the rows change: an upload that fails leaves the
+ * slot as it was (it used to be emptied first).
  */
 export async function uploadDocumentFile(sku, documentType, file, language = null, { task = null } = {}) {
   if (!file) throw new Error('No file selected.');
 
   task?.step('Finding the variant family…');
   const famSkus = await getFamilySkus(sku);
-  task?.progress(0.1, famSkus.length > 1 ? `Clearing the slot on ${famSkus.length} variants…` : 'Clearing the slot…');
-  await clearDocumentSlot(famSkus, documentType, language);
+  const existing = await documentSlotRows(famSkus, documentType, language);
+  const kept = await replaceableObject(existing, file.name, { prefer: sku });
 
   task?.progress(0.2, `Uploading ${file.name}…`);
-  const path = buildObjectPath(sku, file.name);
+  const path = kept?.path ?? buildObjectPath(sku, file.name);
   const { error: upErr } = await supabase.storage.from(DOCS_BUCKET).upload(path, file, {
-    cacheControl: '2592000',
+    cacheControl: DOCUMENT_CACHE_SECONDS,
     upsert: true,
     contentType: file.type || inferMimeType(file.name),
   });
@@ -638,6 +743,8 @@ export async function uploadDocumentFile(sku, documentType, file, language = nul
 
   task?.progress(0.85, 'Saving…');
   const { data: pub } = supabase.storage.from(DOCS_BUCKET).getPublicUrl(path);
+  const link = kept ? versionedUrl(kept.base) : pub.publicUrl;
+  await deleteMediaRows(existing);
   const orders = await nextDisplayOrders(famSkus);
 
   const { data, error } = await supabase
@@ -648,7 +755,7 @@ export async function uploadDocumentFile(sku, documentType, file, language = nul
         media_type: 'document',
         document_type: documentType,
         language,
-        storage_path: pub.publicUrl,
+        storage_path: link,
         file_name: file.name,
         file_size_bytes: file.size ?? null,
         mime_type: file.type || inferMimeType(file.name),
@@ -659,14 +766,17 @@ export async function uploadDocumentFile(sku, documentType, file, language = nul
     .select();
 
   if (error) throw error;
+  // What the slot held and no longer uses: the file just written over is
+  // linked again by the new rows and stays.
+  await deleteStorageObjectsIfUnreferenced(existing.map((e) => e.storage_path));
 
   logActivity({
     action: 'media',
     entityType: 'media',
     entityId: sku,
     target: 'pim',
-    summary: `Uploaded ${documentType} document to ${sku}${famSkus.length > 1 ? ` (shared with ${famSkus.length - 1} family variant(s))` : ''}`,
-    metadata: { documentType, language, sharedWith: famSkus.filter((s) => s !== sku) },
+    summary: `Uploaded ${documentType} document to ${sku}${famSkus.length > 1 ? ` (shared with ${famSkus.length - 1} family variant(s))` : ''}${existing.length ? (kept ? ' — replaced, its link is the same' : ' — replaced, under a new link') : ''}`,
+    metadata: { documentType, language, sharedWith: famSkus.filter((s) => s !== sku), replaced: existing.length > 0, sameLink: Boolean(kept) },
   });
   // The store pages link a document by its file: they take the new one.
   storeDocumentsChanged(famSkus);
