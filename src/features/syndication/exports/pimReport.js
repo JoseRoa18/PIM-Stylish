@@ -1,8 +1,9 @@
 import { supabase } from '@/lib/supabase';
-import { FIELD_DEFS, SECTIONS, sectionOfHeader, CATEGORY_LABELS, ALIAS_LOOKUP, BULLET_RE, IMAGE_LINK_RE, imageLinkHeader, normalizeHeader } from '@/features/import/lib/importSchema';
+import { FIELD_DEFS, EXCLUSION_DEFS, SECTIONS, sectionOfHeader, CATEGORY_LABELS, ALIAS_LOOKUP, BULLET_RE, IMAGE_LINK_RE, imageLinkHeader, normalizeHeader } from '@/features/import/lib/importSchema';
 import { buildSectionedWorkbook } from '@/features/import/lib/sectionedXlsx';
 import { scoreCompleteness, completenessContext, inCompleteness } from '@/features/products/lib/completeness';
 import { CATEGORY_OPTIONS, hasCutOut } from '@/features/products/lib/categories';
+import { isExcluded } from '@/features/syndication/lib/marketplaces';
 import { fetchAllProducts } from './pimExport';
 import { reportKind } from './pimReportKinds';
 
@@ -94,6 +95,13 @@ const importKnows = (header) => {
   return ALIAS_LOOKUP.has(n) || BULLET_RE.test(n) || IMAGE_LINK_RE.test(n);
 };
 const readOnlyHeader = (header, tag = 'read-only') => (importKnows(header) ? `${header} (${tag})` : header);
+// What a report's cells check as they are typed: only the "Excluded:
+// <marketplace>" columns, each a Yes / No list that takes nothing else (user,
+// 2026-11-30). The reports carry no other list; the PIM export has them all.
+const EXCLUSION_HEADERS = new Set(EXCLUSION_DEFS.map((d) => d.label));
+const reportValidation = (header) => (EXCLUSION_HEADERS.has(header) ? { type: 'list', values: ['Yes', 'No'], strict: true } : null);
+// The note every report with those columns carries.
+const EXCLUDED_NOTE = ['Excluded Marketplaces', "One column per marketplace, each with a Yes / No list. Yes = the product is switched off for that marketplace (the product page's Excluded marketplaces switch): it gets nothing there — no pushes, listings, files or promotions. Change a cell and upload the file in Import Products: Yes switches the marketplace off for that product, No switches it back on, an empty cell changes nothing. The Sinks Direct, Stylish and Azuni websites carry every product of their brand and have no column."];
 // The four columns every product row starts with, so a report can be imported.
 const KEY_FIELDS = new Set(['sku', 'model_name', 'brand', 'category']);
 
@@ -150,7 +158,7 @@ export function pimReportSheets({ products, media, aliases, amazon, stock, wix }
   const covered = new Set(['attr:bullet_points', 'attr:bullet_points_fr']); // what the field columns show
   for (const def of FIELD_DEFS) {
     const t = def.target;
-    const id = t.col ? `col:${t.col}` : t.attr ? `attr:${t.attr}` : `dim:${t.dim[0]}.${t.dim[1]}`;
+    const id = t.col ? `col:${t.col}` : t.attr ? `attr:${t.attr}` : t.exclusion ? `excl:${t.exclusion}` : `dim:${t.dim[0]}.${t.dim[1]}`;
     if (covered.has(id)) continue; // two names for one field: the first one shows it
     covered.add(id);
     const section = sectionOfHeader(def.label);
@@ -161,8 +169,10 @@ export function pimReportSheets({ products, media, aliases, amazon, stock, wix }
       money: section.startsWith('pricing'),
       format: /\bURL\b/.test(def.label) ? 'link' : undefined, // Product URL, Warranty URLs
       // (a vessel sink has no cut-out — user, 2026-11-27: its cells stay empty)
+      // (an "Excluded: <marketplace>" column: Yes when the product is switched off for it)
       get: (p) => (def.type === 'category'
         ? categoryName(p.category)
+        : t.exclusion ? (isExcluded(p, t.exclusion) ? 'Yes' : 'No')
         : t.dim?.[0] === 'cut_out_dimensions_in' && !hasCutOut(p) ? ''
         : show(t.col ? p[t.col] : t.attr ? p.attributes?.[t.attr] : p.attributes?.[t.dim[0]]?.[t.dim[1]], def.type)),
     });
@@ -210,7 +220,8 @@ export function pimReportSheets({ products, media, aliases, amazon, stock, wix }
     ...marketplaces.map((m) => ({ section: 'x_channels', header: `${m} ID`, get: (p) => (aliasBy.get(p.sku) ?? []).filter((a) => a.marketplace === m).map((a) => a.alias).join('; ') })),
     { section: 'x_channels', header: 'Wayfair Item Group ID (CA)', get: (p) => show(p.wayfair_item_group_id, 'text') },
     { section: 'x_channels', header: 'Wayfair Item Group ID (USA)', get: (p) => show(p.wayfair_usa_item_group_id, 'text') },
-    { section: 'x_channels', header: 'Excluded Marketplaces', get: (p) => show(p.channel_exclusions, 'text') },
+    // (the excluded marketplaces were one read-only cell of keys here until
+    // 2026-11-30: they are the import's own "Excluded: <marketplace>" columns now)
     { section: 'x_sync', header: 'Wix Product ID', get: (p) => show(p.wix_product_id, 'text') },
     { section: 'x_sync', header: 'Wix Synced', get: (p) => day(p.wix_synced_at) },
     { section: 'x_sync', header: 'Wayfair Synced', get: (p) => day(p.wayfair_synced_at) },
@@ -275,7 +286,10 @@ export function pimReportSheets({ products, media, aliases, amazon, stock, wix }
   const wanted = columns.filter((c) => inKind(c.section) || KEY_FIELDS.has(c.field));
   const catOrder = [...CATEGORY_OPTIONS.map((c) => c.value), ...new Set(products.map((p) => p.category).filter((c) => !CATEGORY_OPTIONS.some((o) => o.value === c)))];
   const sorted = [...products].sort((a, b) => catOrder.indexOf(a.category) - catOrder.indexOf(b.category) || a.sku.localeCompare(b.sku));
-  const sectionDefs = [...SECTIONS, ...REPORT_SECTIONS];
+  // The excluded marketplaces sit right after the websites and marketplace
+  // IDs, where their one cell used to be.
+  const exclusionsSection = SECTIONS.find((s) => s.key === 'exclusions');
+  const sectionDefs = [...SECTIONS.filter((s) => s.key !== 'exclusions'), ...REPORT_SECTIONS.flatMap((s) => (s.key === 'x_channels' ? [s, exclusionsSection] : [s]))];
   const values = wanted.map((c) => sorted.map((p) => c.get(p)));
   const kept = wanted.map((c, i) => ({ ...c, values: values[i] })).filter((c) => KEY_FIELDS.has(c.field) || (!whole && c.field) || c.values.some(filled));
   const sections = sectionDefs
@@ -322,8 +336,9 @@ export function pimReportSheets({ products, media, aliases, amazon, stock, wix }
       attributes: ['Attributes', 'Each field of the product page\'s Overview and Specifications tabs. A field that does not apply to a product (a faucet field on a sink) stays empty.'],
       content: ['Content', 'Titles, descriptions, keywords and each bullet in its own column, in English and French. Descriptions are plain text here: one whose words do not change keeps its formatting in the PIM.'],
       images: ['Images', 'Counts per product and every image as a link, the main one first; the Media sheet lists every file with its type, language set (Universal = language-neutral), order and link. Images and documents are changed on the product page, not from this file.'],
-      ids: ['Marketplace IDs', 'The retailer IDs the PIM keeps on the product can be changed here. The Aliases tab numbers, Amazon Seller SKUs / ASINs and the Wix products (the other columns and the Marketplace IDs sheet) are read-only: they are changed on the product page.'],
+      ids: ['Marketplace IDs', 'The retailer IDs the PIM keeps on the product and its excluded marketplaces can be changed here. The Aliases tab numbers, Amazon Seller SKUs / ASINs and the Wix products (the other columns and the Marketplace IDs sheet) are read-only: they are changed on the product page.'],
     }[kind.key];
+    const excludedNote = inKind('exclusions') ? EXCLUDED_NOTE : null;
     const subjectNotes = {
       name: 'Notes',
       title: `About this report — ${kind.label}`,
@@ -335,6 +350,7 @@ export function pimReportSheets({ products, media, aliases, amazon, stock, wix }
           ['Generated', `${generatedOn}, read live from the PIM. It is a snapshot: later edits in the PIM are not reflected.`],
           [kind.sheet, `One row per product (${products.length}), by category then SKU. Row 1 names the section, row 2 the field; the filters are on row 2.`],
           about,
+          excludedNote,
           ...(kind.key === 'images' ? [] : [howToUpdate]),
         ].filter(Boolean),
       }],
@@ -443,6 +459,7 @@ export function pimReportSheets({ products, media, aliases, amazon, stock, wix }
         ['Stock', "Odoo's Available for Use: Canada = warehouse CBG, USA = warehouse ATL. An empty cell means Odoo does not have the product, so it is not tracked (not 0)."],
         ['Images & Documents', "Counts per product; the Media sheet lists every file with its type, language set (Universal = language-neutral), order and link. Videos and documents are shared by a family's products."],
         ['Marketplace IDs', "The product's Aliases tab (retailer item numbers), the Amazon Seller SKUs and ASINs, and the product of each Wix website — one row per ID."],
+        EXCLUDED_NOTE,
         ['Other / Older Fields', 'Values stored on products by earlier imports that the app no longer reads, kept as they are. The current field with the same meaning is in its own section.'],
         ['Not included', "Wix's own copy of each product (raw data, additional-info sections), price history and the activity log."],
         howToUpdate,
@@ -477,6 +494,6 @@ export async function generatePimReport({ task = null, kind = 'complete' } = {})
   if (task) await task.step(`Building the sheets for ${data.products.length} products…`);
   const { sheets, products, columns, files, ids } = pimReportSheets(data, date, which.key);
   task?.progress(0.55);
-  downloadBlob(await buildSectionedWorkbook(sheets, { task: task?.part(0.55, 1) }), `Stylish_PIM_${which.file}_${date}.xlsx`);
+  downloadBlob(await buildSectionedWorkbook(sheets, { validationFor: reportValidation, task: task?.part(0.55, 1) }), `Stylish_PIM_${which.file}_${date}.xlsx`);
   return { kind: which.key, label: which.label, products, columns, files, ids };
 }

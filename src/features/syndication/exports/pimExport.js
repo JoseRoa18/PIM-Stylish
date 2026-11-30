@@ -24,6 +24,7 @@ import { buildSectionedWorkbook } from '@/features/import/lib/sectionedXlsx';
 import { loadSuggestionLists } from '@/features/import/api/suggestionLists';
 import { accessoryKind } from '@/features/templates/api/templates';
 import { channelCategory, hasCutOut } from '@/features/products/lib/categories';
+import { isExcluded } from '@/features/syndication/lib/marketplaces';
 
 // Exports products back into the PIM's OWN category templates (the same
 // sectioned layout the bulk upload downloads and accepts), filled from the
@@ -111,6 +112,8 @@ function cellValue(product, header) {
   if (def.type === 'category') return CATEGORY_LABELS[product.category] ?? product.category ?? '';
 
   const t = def.target;
+  // "Excluded: <marketplace>": Yes when the product is switched off for it.
+  if (t.exclusion) return isExcluded(product, t.exclusion) ? 'Yes' : 'No';
   // A vessel sink has no cut-out (user, 2026-11-27): its cells stay empty.
   if (t.dim?.[0] === 'cut_out_dimensions_in' && !hasCutOut(product)) return '';
   const raw = t.col

@@ -132,6 +132,9 @@ export function buildImportRows(parsed) {
     const columns = {};
     const attributes = {};
     const dims = {};
+    // marketplace key → true (switched off there) / false, from the
+    // "Excluded: <marketplace>" columns; a cell left empty is not in it
+    const exclusions = {};
     const bulletsEn = [];
     const bulletsFr = [];
     const errors = [];
@@ -187,7 +190,7 @@ export function buildImportRows(parsed) {
         const [group, axis] = def.target.dim;
         if (!dims[group]) dims[group] = {};
         dims[group][axis] = value;
-      }
+      } else if (def.target.exclusion) exclusions[def.target.exclusion] = value;
     }
 
     // Only a sink has a craftsmanship (user, 2026-11-22). A file that still has
@@ -257,6 +260,7 @@ export function buildImportRows(parsed) {
       sku,
       columns,
       attributes,
+      ...(Object.keys(exclusions).length ? { exclusions } : {}),
       errors,
       filledCount: filledLabels.size,
       missing: missingLabels,

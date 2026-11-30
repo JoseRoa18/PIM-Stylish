@@ -17,6 +17,7 @@
 import { canonicalCountry, COUNTRY_NAMES } from '@/features/products/lib/countries';
 import { BRANDS } from '@/features/products/lib/brands';
 import { INCLUDED_FAUCET_TYPES } from '@/features/products/lib/includedFaucet';
+import { MARKETPLACES } from '@/features/syndication/lib/marketplaces';
 import {
   YES_NO_OPTIONS, YES_NO_DNA_OPTIONS, COMPLIANCE_OPTIONS, MANUFACTURER_OPTIONS, COLOR_OPTIONS, FINISH_TYPE_OPTIONS,
   WARRANTY_OPTIONS, WARRANTY_LENGTH_OPTIONS, CRAFTSMANSHIP_OPTIONS, SINK_SHAPE_OPTIONS, INSTALLATION_TYPE_OPTIONS,
@@ -132,6 +133,24 @@ const PRICE_DEFS = [
   ...priceDefs('MAP Costco Canada USD', (s) => `map_usd_costco${s}`),
   ...priceDefs('WC Costco Canada USD', (s) => `cost_usd_costco${s}`),
 ];
+
+// A product's "Excluded marketplaces" switches as Excel columns (user,
+// 2026-11-30: "que el excluded marketplaces sea en dropdown menu donde pueda
+// seleccionar varias opciones"). Excel's list takes one value per cell, so he
+// chose a column per marketplace, each with a Yes / No list: Yes = the product
+// is switched off for that marketplace, No = it is not, an empty cell changes
+// nothing. One per switch of the product page — a new marketplace in the
+// registry gets its column — and none for the websites that carry every
+// product (alwaysOn). `target.exclusion` = the key kept in
+// products.channel_exclusions.
+export const EXCLUSION_DEFS = MARKETPLACES.filter((m) => !m.alwaysOn).map((m) => ({
+  key: `excluded_${m.key}`,
+  label: `Excluded: ${m.label}`,
+  aliases: [],
+  type: 'bool',
+  target: { exclusion: m.key },
+  optional: true,
+}));
 
 export const FIELD_DEFS = [
   // ---------- Identification ----------
@@ -452,6 +471,7 @@ export const FIELD_DEFS = [
   { key: 'description_fr', label: 'Description (FR)', aliases: ['descriptionfr'], type: 'text', target: { attr: 'description_fr' } },
   { key: 'marketing_copy', label: 'Short Description - Marketing Copy', aliases: ['shortdescriptionmarketingcopy', 'marketingcopy', 'shortdescription'], type: 'text', target: { attr: 'marketing_copy' } },
   { key: 'product_url', label: 'Product URL', aliases: ['stylishproducturl', 'producturl', 'productpageurl'], type: 'text', target: { attr: 'product_url' } },
+  ...EXCLUSION_DEFS,
 ];
 
 // Bullets are matched by pattern, not by alias list: "Bullet/Feature 3 (EN)"
@@ -872,6 +892,7 @@ export const SECTIONS = [
   { key: 'content_en', title: 'Content — English', color: '0D47A1' },
   { key: 'content_fr', title: 'Content — French', color: '283593' },
   { key: 'retailer', title: 'Retailer IDs', color: '5D4037' },
+  { key: 'exclusions', title: 'Excluded Marketplaces — Yes = switched off there', color: 'AD1457' },
   { key: 'other', title: 'Other', color: '757575' },
 ];
 const SECTION_FIELDS = {
@@ -912,6 +933,7 @@ const SECTION_FIELDS = {
   content_en: ['general_title_en', 'description_en', 'marketing_copy', 'keywords_en', 'product_care', 'product_url'],
   content_fr: ['general_title_fr', 'description_fr', 'keywords_fr'],
   retailer: ['bbb_ca_upc', 'asin', 'amazon_fnsku', 'homedepot_ca_sku', 'bbb_ca_sku', 'rona_ca_sku', 'bestbuy_ca_sku', 'bbb_com_sku', 'lowes_sku', 'wayfair_sku'],
+  exclusions: EXCLUSION_DEFS.map((d) => d.key),
 };
 const SECTION_OF_FIELD = new Map(Object.entries(SECTION_FIELDS).flatMap(([s, keys]) => keys.map((k) => [k, s])));
 // A sink's installation holes are the sink's own (its faucet holes); an
@@ -943,6 +965,7 @@ const ALWAYS = [
   'Warranty URL (USA)', 'Warranty URL (Canada)', 'Warranty Text (USA)', 'Warranty Text (Canada)',
   'General Title (EN)', 'Description (EN)', 'Short Description - Marketing Copy', 'Search Keywords (EN)',
   'General Title (FR)', 'Description (FR)', 'Search Keywords (FR)',
+  ...EXCLUSION_DEFS.map((d) => d.label),
 ];
 // …and what one kind of product carries beyond its vendor sheet (the fields
 // the catalog holds for it, 2026-10-15).
@@ -1112,11 +1135,13 @@ export function dropdownFor(header, kind = null) {
 // `strict` (user, 2026-10-15: "solo número, no letras ni símbolos"): a number,
 // a UPC, and a list made only of numbers (counts, radius, rotation, flow
 // rate) refuse anything else; the other lists only warn, as the page keeps a
-// value off its list.
+// value off its list. An exclusion column refuses anything but Yes / No: a
+// word the import cannot read would be an empty cell to it, and change nothing
+// without a sign.
 const NUMERIC_TEXT = /^\d+(\.\d+)?$/;
 export function excelValidationFor(header, kind = null, suggestions = {}) {
   const fixed = dropdownFor(header, kind);
-  if (fixed?.length) return { type: 'list', values: fixed, strict: fixed.every((v) => NUMERIC_TEXT.test(v)) };
+  if (fixed?.length) return { type: 'list', values: fixed, strict: fixed.every((v) => NUMERIC_TEXT.test(v)) || Boolean(defForHeader(header)?.target.exclusion) };
   if (BULLET_RE.test(normalizeHeader(header))) return null;
   const def = defForHeader(header);
   if (!def) return null;

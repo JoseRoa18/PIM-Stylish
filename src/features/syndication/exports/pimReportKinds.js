@@ -57,10 +57,10 @@ export const REPORT_KINDS = [
   {
     key: 'ids',
     label: 'Marketplace IDs',
-    hint: 'Retailer item numbers, Amazon, Wayfair and Wix IDs.',
+    hint: 'Retailer item numbers, Amazon, Wayfair and Wix IDs, and the marketplaces each product is excluded from (Yes / No, which can be uploaded back).',
     file: 'Marketplace_IDs_Report',
     sheet: 'IDs by product',
-    sections: ['retailer', 'x_channels'],
+    sections: ['retailer', 'x_channels', 'exclusions'],
     extra: ['ids'],
   },
 ];

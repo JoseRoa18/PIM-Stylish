@@ -2,7 +2,7 @@ import { supabase } from '@/lib/supabase';
 import { syncVariantFamilies } from '@/features/products/api/variantFamilies';
 import { logActivity } from '@/features/activity/api/activityLog';
 import { upcKey } from '@/features/import/lib/upcCheck';
-import { updatePatch } from '@/features/import/lib/importChanges';
+import { exclusionsAfter, updatePatch } from '@/features/import/lib/importChanges';
 import { sendToOdoo, changedOdooFields, ODOO_COLUMNS } from '@/features/odoo/api/odooPush';
 
 /**
@@ -113,9 +113,14 @@ export async function importProducts(rows, existingMap, onProgress, { task = nul
       const allCols = new Set();
       for (const r of newRows) Object.keys(r.columns).forEach((k) => allCols.add(k));
 
+      // The "Excluded: <marketplace>" cells of a new product: its list, for
+      // every row of the batch once one row has such a cell (the column takes
+      // no null).
+      const withExclusions = newRows.some((r) => r.exclusions);
       const payload = newRows.map((r) => {
         const row = { workflow_status: 'new', attributes: r.attributes };
         for (const col of allCols) row[col] = r.columns[col] ?? null;
+        if (withExclusions) row.channel_exclusions = exclusionsAfter(r);
         return row;
       });
 
@@ -201,8 +206,9 @@ function sendImportToOdoo(written, existingMap, create) {
 }
 
 // One Activity Log entry per import (2026-10-16): how many products it created
-// and updated, and the obsolete marks it set or removed (user: who marked it
-// and when). Each product's History holds every field the import changed.
+// and updated, the obsolete marks it set or removed (user: who marked it and
+// when) and the marketplaces it switched off or back on (2026-11-30). Each
+// product's History holds every field the import changed.
 function logImport(written, existingMap) {
   if (!written.length) return;
   const created = written.filter((w) => w.isNew).length;
@@ -210,14 +216,23 @@ function logImport(written, existingMap) {
   const wasObsolete = (sku) => Boolean(existingMap.get(sku)?.is_obsolete);
   const marked = written.filter(({ r, isNew }) => r.columns.is_obsolete === true && (isNew || !wasObsolete(r.sku))).map(({ r }) => r.sku);
   const unmarked = written.filter(({ r, isNew }) => !isNew && r.columns.is_obsolete === false && wasObsolete(r.sku)).map(({ r }) => r.sku);
+  // per product: the marketplaces switched off (`on`) and back on (`off`)
+  const exclusions = written.map(({ r, isNew }) => {
+    if (!r.exclusions) return null;
+    const before = new Set(isNew ? [] : existingMap.get(r.sku)?.channel_exclusions ?? []);
+    const on = Object.keys(r.exclusions).filter((k) => r.exclusions[k] && !before.has(k)).sort();
+    const off = Object.keys(r.exclusions).filter((k) => !r.exclusions[k] && before.has(k)).sort();
+    return on.length || off.length ? { sku: r.sku, excluded: on, back_on: off } : null;
+  }).filter(Boolean);
   const parts = [`${created} created`, `${updated} updated`];
   if (marked.length) parts.push(`${marked.length} marked obsolete`);
   if (unmarked.length) parts.push(`obsolete mark removed from ${unmarked.length}`);
+  if (exclusions.length) parts.push(`excluded marketplaces changed on ${exclusions.length}`);
   logActivity({
     action: 'import',
     entityType: 'product',
     entityId: written.length === 1 ? written[0].r.sku : `${written.length} products`,
     summary: `Imported ${written.length} ${written.length === 1 ? 'product' : 'products'} from a spreadsheet (${parts.join(', ')})`,
-    metadata: { created, updated, skus: written.map(({ r }) => r.sku), marked_obsolete: marked, unmarked_obsolete: unmarked },
+    metadata: { created, updated, skus: written.map(({ r }) => r.sku), marked_obsolete: marked, unmarked_obsolete: unmarked, ...(exclusions.length ? { exclusions } : {}) },
   });
 }

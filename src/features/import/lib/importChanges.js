@@ -1,4 +1,4 @@
-import { FIELD_DEFS } from './importSchema';
+import { FIELD_DEFS, EXCLUSION_DEFS } from './importSchema';
 
 // What an import row would CHANGE on a product the PIM already has (user,
 // 2026-11-11: a report must be importable and "que actualice aquellos datos
@@ -73,12 +73,30 @@ const shown = (v) => {
   return text(v);
 };
 const BULLETS = { bullet_points: 'Bullets (EN)', bullet_points_fr: 'Bullets (FR)' };
+const EXCLUSION_LABEL = new Map(EXCLUSION_DEFS.map((d) => [d.target.exclusion, d.label]));
+
+/**
+ * The marketplaces a product is switched off for once the row is applied
+ * (products.channel_exclusions): what it has today — nothing, for a new
+ * product — with the row's "Excluded: <marketplace>" cells on top: Yes adds
+ * the marketplace, No takes it off, a marketplace the row does not name stays
+ * as it is.
+ */
+export function exclusionsAfter(row, product = null) {
+  const keys = new Set(product?.channel_exclusions ?? []);
+  for (const [key, off] of Object.entries(row.exclusions ?? {})) {
+    if (off) keys.add(key);
+    else keys.delete(key);
+  }
+  return [...keys].sort();
+}
 const isGroup = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
 
 /**
  * What the row would change on the product:
- * [{ key, label, from, to }] — `key` is `col:<column>`, `attr:<attribute>` or
- * `dim:<group>.<axis>`; `from` / `to` are texts to show ('' = empty).
+ * [{ key, label, from, to }] — `key` is `col:<column>`, `attr:<attribute>`,
+ * `dim:<group>.<axis>` or `excl:<marketplace>`; `from` / `to` are texts to
+ * show ('' = empty).
  */
 export function rowChanges(row, product) {
   const out = [];
@@ -104,6 +122,12 @@ export function rowChanges(row, product) {
     if (sameValue(before[name], value, BULLETS[name] ? 'bullets' : def?.type)) continue;
     out.push({ key: `attr:${name}`, label: BULLETS[name] ?? def?.label ?? name, from: shown(before[name]), to: shown(value) });
   }
+  // the marketplaces the row switches off or back on
+  const off = new Set(product?.channel_exclusions ?? []);
+  for (const [key, want] of Object.entries(row.exclusions ?? {})) {
+    if (off.has(key) === want) continue;
+    out.push({ key: `excl:${key}`, label: EXCLUSION_LABEL.get(key) ?? `Excluded: ${key}`, from: shown(off.has(key)), to: shown(want) });
+  }
   return out;
 }
 
@@ -123,6 +147,11 @@ export function updatePatch(row, product) {
     const name = c.key.slice(cut + 1);
     if (kind === 'col') {
       patch[name] = row.columns[name];
+      continue;
+    }
+    if (kind === 'excl') {
+      // one column holds them all: the product's own list with the row's cells on top
+      patch.channel_exclusions = exclusionsAfter(row, product);
       continue;
     }
     attributes ??= { ...(product?.attributes ?? {}) };
