@@ -21,7 +21,10 @@
 //                ScraperAPI (backup, Hobby plan) — tested store by store on
 //                2026-10-19. Menards only opens through Bright Data's ASYNC
 //                mode from a US exit (minutes per page), so its links are
-//                submitted as jobs and collected on a later pass. Rhythm
+//                submitted as jobs and collected on a later pass. A page the
+//                unlocker does not hand over in the minute a request may
+//                last is asked for and collected by a later call (2026-11-27,
+//                see "ask now, collect later"). Rhythm
 //                (user, 2026-10-26): every link on Monday, Wednesday and
 //                Friday from 1 AM Eastern, a new one right away, a link
 //                without an answer again after a few hours that day
@@ -56,6 +59,10 @@
 //                product, Other finish, and Out of stock when we do have
 //                stock of the product in the store's country. Cron
 //                where-to-buy-daily-reread, 1 AM Eastern; see dailyReread.
+// mode "midday-reread" — the Broken links, and the Out of stock ones of
+//                products we have stock of, are read again at 10 AM and at
+//                2 PM Eastern, every day (user, 2026-11-27). Cron
+//                where-to-buy-midday-reread; see MIDDAY_PLAN.
 // mode "reread" — { retailer, skus, since? }: "Read again" — those products'
 //                pages of that store are opened now, in this call (admins and
 //                editors). Price Alignment asks it for a store read from its
@@ -915,7 +922,8 @@ async function refreshSinksDirect(pim: PimLinks, now: string) {
 //   ok / broken  a verdict (broken = 404 / 410 or a "not found" page)
 //   soft         weak sign of a dead link (two on different days = broken)
 //   none         no answer (blocked, timeout, no credits) — tried again later
-//   waiting      a Menards job still running; submitted: one was just sent
+//   waiting      a scraper's job still running, or a page asked of the
+//                unlocker not there yet; submitted: one was just asked for
 //   later        not tried: the call ran out of time
 type Kind = "ok" | "broken" | "soft" | "none" | "waiting" | "submitted" | "later";
 // What an OK page says about its product (pageProduct.js).
@@ -926,7 +934,8 @@ interface PageRead {
   subSku: string | null; reviewCount?: number | null; rating?: number | null; optionLinks: OptionLink[]; canonical: string | null; optionStale?: boolean; choiceCount?: number | null;
   movedFrom?: string | null;
 }
-interface Outcome { kind: Kind; via?: Method; status?: number | null; note?: string | null; finalUrl?: string | null; jobId?: string; page?: PageRead | null; priceBlind?: boolean; title?: string; soldOut?: string; down?: boolean }
+// `refused`: the service itself turned the request down (a bad address) — asking again changes nothing.
+interface Outcome { kind: Kind; via?: Method; status?: number | null; note?: string | null; finalUrl?: string | null; jobId?: string; page?: PageRead | null; priceBlind?: boolean; title?: string; soldOut?: string; down?: boolean; refused?: boolean }
 
 const METHOD_LABEL: Record<Method, string> = { direct: "Direct", brightdata: "Bright Data", scraperapi: "ScraperAPI", scraper: "Bright Data scraper" };
 // Time an attempt may take, so a call never starts one it cannot finish.
@@ -1051,9 +1060,56 @@ async function brightDataAgain(row: DueRow, ms = SECOND_LOOK_MS): Promise<Outcom
   return j.status_code === 200 ? judgePage(200, j.body ?? "", row, "brightdata") : null;
 }
 
-async function viaBrightData(row: DueRow, deadline: number): Promise<Outcome> {
-  const url = row.url;
-  if (!BRIGHTDATA_API_TOKEN) return { kind: "none", via: "brightdata", note: "not configured" };
+// A page the unlocker handed over — at once, or collected later — judged, with
+// the second looks its store needs. `code` = the store's own status, `said` =
+// what the unlocker said about it (x-brd-error).
+async function unlocked(row: DueRow, code: number | null, body: string, said: string | null, deadline: number): Promise<Outcome> {
+  // 5xx / 403 / 429 here are the store or the unlocker turning the page down.
+  if (code === null || code >= 500 || code === 403 || code === 429) {
+    const miss: Outcome = { kind: "none", via: "brightdata", status: code, note: said ?? `HTTP ${code}` };
+    if (!UNLOCKER_SECOND_TRY.has(row.retailer) || Date.now() + SECOND_TRY_MS + 3000 >= deadline) return miss;
+    return (await brightDataAgain(row, SECOND_TRY_MS).catch(() => null)) ?? miss;
+  }
+  const out = await lookAgain(row, judgePage(code, body, row, "brightdata"), deadline, () => brightDataAgain(row));
+  // Lowe's: now and then the unlocker hands over a copy of the product's
+  // page without its data — 2 of the first ~100 reads on 2026-11-25
+  // (K-150SM, K-135S: their stored price and model were emptied, and one
+  // took a sign toward Broken), each read whole at the next request, 3 of
+  // 3. Such a copy is asked for once more, and the copy with the product
+  // is the answer; only two copies without it count as a page without the
+  // product.
+  if (UNLOCKER_SECOND_TRY.has(row.retailer) && (out.kind === "soft" || (out.kind === "ok" && !out.page)) && Date.now() + SECOND_TRY_MS + 3000 < deadline) {
+    const again = await brightDataAgain(row, SECOND_TRY_MS).catch(() => null);
+    if (again?.kind === "ok" && again.page) return again;
+  }
+  // Rona's new page (2026-11) has no price in it: its own item service gives
+  // the price and the stock — one more request, in this link's own turn. A
+  // call with no time left for it leaves the link for the next one (5
+  // minutes): on the first afternoon 11 of ~80 products were read at the end
+  // of a call and kept no price, with the service answering for each. The
+  // service is asked twice at most; without an answer the reading stays as
+  // the page gave it (no price, and its note says so) until the next pass.
+  const ask = out.kind === "ok" && out.page ? ronaServiceUrl(out.page) : null;
+  if (ask) {
+    if (Date.now() + RONA_SERVICE_MS + 3000 >= deadline) return { kind: "later", via: "brightdata" };
+    for (let attempt = 0; attempt < 2 && ronaServiceUrl(out.page!) && Date.now() + RONA_SERVICE_MS + 3000 < deadline; attempt++) {
+      try {
+        const r2 = await fetch("https://api.brightdata.com/request", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${BRIGHTDATA_API_TOKEN}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ zone: BRIGHTDATA_ZONE, url: ask, format: "json" }),
+          signal: AbortSignal.timeout(RONA_SERVICE_MS),
+        });
+        const j2 = r2.ok ? await r2.json() as { status_code?: number; body?: string } : null;
+        if (j2?.status_code === 200) out.page = withRonaService(out.page!, j2.body ?? "");
+      } catch { /* no answer in time */ }
+    }
+  }
+  return out;
+}
+
+// One request that waits for the page: Bright Data cuts it at 60 seconds.
+async function brightDataNow(row: DueRow, deadline: number): Promise<Outcome> {
   while (brightData.inFlight >= BD_MAX_IN_FLIGHT || Date.now() < brightData.coolUntil) {
     if (Date.now() + METHOD_MS.brightdata > deadline) return { kind: "later", via: "brightdata" };
     await new Promise((ok) => setTimeout(ok, 500));
@@ -1063,59 +1119,114 @@ async function viaBrightData(row: DueRow, deadline: number): Promise<Outcome> {
     const r = await fetch("https://api.brightdata.com/request", {
       method: "POST",
       headers: { Authorization: `Bearer ${BRIGHTDATA_API_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ zone: BRIGHTDATA_ZONE, url: asUri(url), format: "json" }),
+      body: JSON.stringify({ zone: BRIGHTDATA_ZONE, url: asUri(row.url), format: "json" }),
       signal: AbortSignal.timeout(65000),
     });
     if (r.status === 429) { brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; return { kind: "later", via: "brightdata" }; }
-    if (!r.ok) return { kind: "none", via: "brightdata", note: `HTTP ${r.status} from the service` };
+    if (!r.ok) return { kind: "none", via: "brightdata", note: `HTTP ${r.status} from the service`, refused: r.status < 500 };
     const j = await r.json() as { status_code?: number; headers?: Record<string, string>; body?: string };
-    const code = j.status_code ?? null;
     if (RATE_LIMIT_RE.test(j.headers?.["x-brd-error"] ?? "")) { brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; return { kind: "later", via: "brightdata" }; }
-    // 5xx / 403 / 429 here are the store or the unlocker turning the page down.
-    if (code === null || code >= 500 || code === 403 || code === 429) {
-      const miss: Outcome = { kind: "none", via: "brightdata", status: code, note: j.headers?.["x-brd-error"] ?? `HTTP ${code}` };
-      if (!UNLOCKER_SECOND_TRY.has(row.retailer) || Date.now() + SECOND_TRY_MS + 3000 >= deadline) return miss;
-      return (await brightDataAgain(row, SECOND_TRY_MS).catch(() => null)) ?? miss;
-    }
-    const out = await lookAgain(row, judgePage(code, j.body ?? "", row, "brightdata"), deadline, () => brightDataAgain(row));
-    // Lowe's: now and then the unlocker hands over a copy of the product's
-    // page without its data — 2 of the first ~100 reads on 2026-11-25
-    // (K-150SM, K-135S: their stored price and model were emptied, and one
-    // took a sign toward Broken), each read whole at the next request, 3 of
-    // 3. Such a copy is asked for once more, and the copy with the product
-    // is the answer; only two copies without it count as a page without the
-    // product.
-    if (UNLOCKER_SECOND_TRY.has(row.retailer) && (out.kind === "soft" || (out.kind === "ok" && !out.page)) && Date.now() + SECOND_TRY_MS + 3000 < deadline) {
-      const again = await brightDataAgain(row, SECOND_TRY_MS).catch(() => null);
-      if (again?.kind === "ok" && again.page) return again;
-    }
-    // Rona's new page (2026-11) has no price in it: its own item service gives
-    // the price and the stock — one more request, in this link's own turn. A
-    // call with no time left for it leaves the link for the next one (5
-    // minutes): on the first afternoon 11 of ~80 products were read at the end
-    // of a call and kept no price, with the service answering for each. The
-    // service is asked twice at most; without an answer the reading stays as
-    // the page gave it (no price, and its note says so) until the next pass.
-    const ask = out.kind === "ok" && out.page ? ronaServiceUrl(out.page) : null;
-    if (ask) {
-      if (Date.now() + RONA_SERVICE_MS + 3000 >= deadline) return { kind: "later", via: "brightdata" };
-      for (let attempt = 0; attempt < 2 && ronaServiceUrl(out.page!) && Date.now() + RONA_SERVICE_MS + 3000 < deadline; attempt++) {
-        try {
-          const r2 = await fetch("https://api.brightdata.com/request", {
-            method: "POST",
-            headers: { Authorization: `Bearer ${BRIGHTDATA_API_TOKEN}`, "Content-Type": "application/json" },
-            body: JSON.stringify({ zone: BRIGHTDATA_ZONE, url: ask, format: "json" }),
-            signal: AbortSignal.timeout(RONA_SERVICE_MS),
-          });
-          const j2 = r2.ok ? await r2.json() as { status_code?: number; body?: string } : null;
-          if (j2?.status_code === 200) out.page = withRonaService(out.page!, j2.body ?? "");
-        } catch { /* no answer in time */ }
-      }
-    }
-    return out;
+    return await unlocked(row, j.status_code ?? null, j.body ?? "", j.headers?.["x-brd-error"] ?? null, deadline);
   } catch (e) {
     return { kind: "none", via: "brightdata", note: (e as Error).name === "TimeoutError" ? "no answer in 60 s" : (e as Error).message.slice(0, 80) };
   } finally { brightData.inFlight -= 1; }
+}
+
+// ---------------------------------------------------------------- ask now, collect later
+// A request that waits for its page is cut by Bright Data at 60 seconds, and
+// some stores take longer than that on a bad day. On Friday 2026-11-27 Best
+// Buy's pages did not come in the minute at all (7 of 8 requests cut, also one
+// page at a time; 187 of its 302 addresses had no answer seven hours into the
+// pass) and Home Depot Canada's took ~54 s when they came (103 of 349
+// unanswered) — user: "revisa la documentación y hazlo", "tenemos que arreglar
+// ese problema de Best Buy". The same unlocker also takes a page to be
+// COLLECTED LATER (its asynchronous requests, read in its documentation that
+// day and tried on our zone as it is):
+//   POST /unblocker/req?zone=…  { url }      → { response_id }, at once
+//   GET  /unblocker/get_result?zone=…&response_id=…
+//        202 while it works on it; 200 with the page itself as the body and
+//        the store's status in the x-brd-status-code header — or, for a page
+//        the store does not have, a small JSON { status_code: 404, error:
+//        true }; kept 48 hours; collecting costs nothing.
+// Tried that day on addresses the pass had missed: Best Buy 8 of 8 pages (five
+// within 141 s, the last at 357 s), Home Depot Canada 6 of 6 in 16–141 s, Rona
+// 3 of 3 in 32–48 s, and an address that does not exist answered 404.
+//   - Any store read through the unlocker: when the request that waits ends
+//     without a page, the page is asked for to be collected (`later` "after")
+//     instead of counting a miss — also for a read a person asked for, whose
+//     tab keeps asking until the page is there.
+//   - Best Buy and Home Depot Canada in the passes: asked for straight away
+//     (LATER_FIRST), so no request sits a minute in a lane for nothing.
+// The id is kept in the row's job_id, with a prefix that tells it from a
+// scraper's job; a later call collects the page (a minute after, then every 2
+// minutes; 3 hours without one is a miss) and judges it like any other. The
+// suggestions' candidates have no row to keep an id in: they only wait.
+const LATER_PREFIX = "u:";
+const isLaterJob = (id?: string | null): boolean => Boolean(id?.startsWith(LATER_PREFIX));
+const LATER_FIRST = new Set(["bestbuy_ca", "homedepot_ca"]);
+const LATER_FIRST_LOOK_MS = 60e3; // a page asked for is looked for a minute later,
+const LATER_LOOK_MS = 2 * 60e3;   // then every 2 minutes (a call starts about that often while links are due)
+const LATER_GIVEUP_HOURS = 3;     // no page after 3 hours: no answer
+const LATER_POOL = 120;           // rows a call collects (both sites' rows of an address)
+const LATER_LANES = 6;
+// The exit the pages were asked through when they were tried (a Canadian visitor for a Canadian store).
+const LATER_COUNTRY: Record<string, string> = { bestbuy_ca: "ca", homedepot_ca: "ca" };
+type LaterMode = "never" | "after" | "first";
+const laterApi = (path: string) => `https://api.brightdata.com/unblocker/${path}${path.includes("?") ? "&" : "?"}zone=${encodeURIComponent(BRIGHTDATA_ZONE)}`;
+
+// Ask for the row's page, to be collected by a later call (null: not taken).
+async function askLater(row: DueRow): Promise<Outcome | null> {
+  try {
+    const r = await fetch(laterApi("req"), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${BRIGHTDATA_API_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ url: asUri(row.url), ...(LATER_COUNTRY[row.retailer] ? { country: LATER_COUNTRY[row.retailer] } : {}) }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) return null;
+    const id = ((await r.json().catch(() => null)) as { response_id?: string } | null)?.response_id ?? r.headers.get("x-response-id");
+    return id ? { kind: "submitted", via: "brightdata", jobId: `${LATER_PREFIX}${id}` } : null;
+  } catch { return null; }
+}
+
+// The page asked for earlier: there (judged), still coming, or never came.
+async function collectLater(row: DueRow, deadline: number): Promise<Outcome> {
+  const hours = (Date.now() - Date.parse(row.job_at ?? "")) / 3600e3;
+  const still: Outcome = !Number.isFinite(hours) || hours >= LATER_GIVEUP_HOURS
+    ? { kind: "none", via: "brightdata", note: `no page in ${LATER_GIVEUP_HOURS} h` }
+    : { kind: "waiting", via: "brightdata" };
+  try {
+    const r = await fetch(laterApi(`get_result?response_id=${encodeURIComponent((row.job_id ?? "").slice(LATER_PREFIX.length))}`), {
+      headers: { Authorization: `Bearer ${BRIGHTDATA_API_TOKEN}` },
+      signal: AbortSignal.timeout(45000),
+    });
+    if (r.status === 404) return { kind: "none", via: "brightdata", note: "the page asked for was not kept" };
+    if (r.status !== 200) { await r.body?.cancel().catch(() => {}); return still; }
+    const body = await r.text();
+    const said = r.headers.get("x-brd-error");
+    const code = Number(r.headers.get("x-brd-status-code")) || null;
+    // What the store or the unlocker refused comes as a small JSON, not a page.
+    if (body.length < 2000 && body.trimStart().startsWith("{")) {
+      let j: { status_code?: number; message?: string; error?: boolean } | null = null;
+      try { j = JSON.parse(body); } catch { /* a short page after all */ }
+      if (j?.error) return await unlocked(row, Number(j.status_code) || code, "", said ?? j.message ?? null, deadline);
+    }
+    return await unlocked(row, code ?? 200, body, said, deadline);
+  } catch { return still; }
+}
+
+// `later`: what to do when the page does not come in the minute a request may
+// last — "never" (the miss stands), "after" (ask for it to be collected), or
+// "first" (ask for it straight away, without the wait).
+async function viaBrightData(row: DueRow, deadline: number, later: LaterMode = "never"): Promise<Outcome> {
+  if (!BRIGHTDATA_API_TOKEN) return { kind: "none", via: "brightdata", note: "not configured" };
+  if (later === "first") {
+    const asked = await askLater(row);
+    if (asked) return asked;
+  }
+  const o = await brightDataNow(row, deadline);
+  if (later === "never" || o.kind !== "none" || o.refused) return o;
+  return (await askLater(row)) ?? o;
 }
 
 // ScraperAPI's Hobby plan (user, 2026-10-29 — it was the free plan's 1,000
@@ -1248,6 +1359,8 @@ const SCRAPER_TURN = 3;
 function toScraper(row: { retailer: string; job_id?: string | null; fail_count?: number | null }, asked = false): boolean {
   if (!SCRAPERS[row.retailer]) return false;
   if (SCRAPER_FIRST.has(row.retailer)) return true;
+  // Its page was asked of the unlocker, to be collected: that answer comes first.
+  if (isLaterJob(row.job_id)) return false;
   if (asked || !ROUTES[row.retailer]?.includes("scraper")) return false;
   return Boolean(row.job_id) || (row.fail_count ?? 0) % SCRAPER_TURN === SCRAPER_TURN - 1;
 }
@@ -1380,7 +1493,9 @@ function triesInOrder(route: Method[], fails: number): Method[] {
 const SCRAPERAPI_FIRST = new Set(["bbb_us", "overstock_us", "ebay"]);
 const SCRAPERAPI_AFTER_FAILS = 2;
 
-async function checkRow(row: DueRow, deadline: number): Promise<Outcome> {
+// `later`: see viaBrightData — a page that does not come in time may be asked
+// for, to be collected by a later call (only a link with a row to keep it in).
+async function checkRow(row: DueRow, deadline: number, later: LaterMode = "never"): Promise<Outcome> {
   row = { ...row, url: requestUrl(row.retailer, row.url) };
   const misses: string[] = [];
   let last: Outcome = { kind: "none", note: "not tried" };
@@ -1390,7 +1505,20 @@ async function checkRow(row: DueRow, deadline: number): Promise<Outcome> {
     // as one batch (toScraper, checkScrapers).
     if (m === "scraper") continue;
     if (m === "scraperapi" && !SCRAPERAPI_FIRST.has(row.retailer) && (row.fail_count ?? 0) < SCRAPERAPI_AFTER_FAILS) continue;
-    if (Date.now() + METHOD_MS[m] > deadline) return provisional ?? (misses.length ? { kind: "none", note: misses.join(" · ") } : { kind: "later" });
+    if (Date.now() + METHOD_MS[m] > deadline) {
+      // The server's own probe got no page and the call has no time left for
+      // a request that waits: the page is asked of the unlocker, to be
+      // collected, instead of counting a miss. Walmart's links go one at a
+      // time in a single lane, ~8 s each through the unlocker, so of 20 in a
+      // call the first five or six were read and the others missed — 20 of
+      // Walmart USA's 59 in the first 10 AM read (2026-11-27), each then
+      // waiting hours, or for its next pass.
+      if (m === "brightdata" && later !== "never" && (misses.length || provisional) && BRIGHTDATA_API_TOKEN) {
+        const asked = await askLater(row);
+        if (asked) return asked;
+      }
+      return provisional ?? (misses.length ? { kind: "none", note: misses.join(" · ") } : { kind: "later" });
+    }
     let o: Outcome;
     if (m === "direct") {
       const p = await probe(row.url);
@@ -1408,7 +1536,7 @@ async function checkRow(row: DueRow, deadline: number): Promise<Outcome> {
         o.page = readProductPage(p.body, row.retailer, row.url);
         if (PRICE_BLIND.has(row.retailer)) o.priceBlind = true;
       }
-    } else if (m === "brightdata") o = await viaBrightData(row, deadline);
+    } else if (m === "brightdata") o = await viaBrightData(row, deadline, later);
     else o = await viaScraperApi(row);
     if (o.kind === "soft") { provisional ??= o; misses.push(`${METHOD_LABEL[m]}: ${o.note ?? "no product"}`); continue; }
     if (o.kind !== "none") return o;
@@ -1682,11 +1810,13 @@ function patchFor(row: DueRow, o: Judged, now: string, stock: OwnStock = new Map
         ...(row.verdict === "pending" ? { note: `Not verified yet — ${o.note ?? "no answer"}`, checked_at: now } : {}),
       };
     }
+    // A page asked of the unlocker is looked for a minute later, then every 2
+    // minutes; a scraper's job after 10 minutes, then every 20.
     case "submitted": return {
-      job_id: o.jobId, job_at: now, next_check_at: at(JOB_POLL_MIN * 60e3),
-      ...(row.verdict === "pending" ? { note: `Opening through Bright Data's ${SCRAPERS[row.retailer]?.label ?? ""} scraper (takes a few minutes)` } : {}),
+      job_id: o.jobId, job_at: now, next_check_at: at(isLaterJob(o.jobId) ? LATER_FIRST_LOOK_MS : JOB_POLL_MIN * 60e3),
+      ...(row.verdict === "pending" ? { note: isLaterJob(o.jobId) ? "Not verified yet — the page was asked for, its answer comes in a few minutes" : `Opening through Bright Data's ${SCRAPERS[row.retailer]?.label ?? ""} scraper (takes a few minutes)` } : {}),
     };
-    case "waiting": return { next_check_at: at(20 * 60e3) };
+    case "waiting": return { next_check_at: at(o.via === "brightdata" ? LATER_LOOK_MS : 20 * 60e3) };
     case "later": return { next_check_at: o.via === "brightdata" ? at(5 * 60e3) : now };
   }
   return null;
@@ -1765,11 +1895,17 @@ async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean;
   // Named products: their links are wanted now (toScraper's `asked`).
   const asked = Boolean(opts.skus?.length);
   const scraperTurn = (r: DueRow) => toScraper(r, asked);
+  // The pages asked of the unlocker earlier, the oldest first: collecting one
+  // takes no lane of its store, so they are a pool of their own and the two
+  // below take only links with no page on its way.
+  const laterDue = asked ? [] : await rest<DueRow[]>(`where_to_buy_links?select=${DUE_COLUMNS}&${dueFilter()}&job_id=like.${encodeURIComponent(LATER_PREFIX)}*&order=job_at.asc&limit=${LATER_POOL}`, { headers: { Prefer: "count=none" } });
+  if (laterDue.length >= LATER_POOL) leftDue = true;
   const pooled = asked
     ? await rest<DueRow[]>(`where_to_buy_links?select=${DUE_COLUMNS}&sku=${inList(opts.skus!)}${opts.retailer ? `&retailer=eq.${encodeURIComponent(opts.retailer)}` : ""}&${opts.dueOnly ? dueFilter() : "url=not.is.null&verdict=not.in.(missing,manual)"}`, { headers: { Prefer: "count=none" } })
     : [
-      ...await pool(`retailer=${inList(UNLOCKER_RETAILERS)}`, "verdict.desc,next_check_at.asc.nullsfirst", 1000, UNLOCKER_PER_HOST, UNLOCKER_BATCH),
-      ...await pool(`retailer=not.${inList([...UNLOCKER_RETAILERS, ...SCRAPER_RETAILERS])}`, "next_check_at.asc.nullsfirst", 1000, DIRECT_PER_HOST, opts.limit ?? DIRECT_BATCH),
+      ...laterDue,
+      ...await pool(`retailer=${inList(UNLOCKER_RETAILERS)}&job_id=is.null`, "verdict.desc,next_check_at.asc.nullsfirst", 1000, UNLOCKER_PER_HOST, UNLOCKER_BATCH),
+      ...await pool(`retailer=not.${inList([...UNLOCKER_RETAILERS, ...SCRAPER_RETAILERS])}&job_id=is.null`, "next_check_at.asc.nullsfirst", 1000, DIRECT_PER_HOST, opts.limit ?? DIRECT_BATCH),
       // The scrapers' links: every due link of a store read only there, and
       // of a store that keeps its scraper as the backup (Lowe's) only the
       // ones whose turn it is — the others are the unlocker pool's.
@@ -1800,15 +1936,32 @@ async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean;
   // A scraper's links (Menards; Lowe's when it is the backup's turn) go as
   // one batch per store (checkScrapers), the rest by host.
   const byHost = new Map<string, DueRow[]>();
+  // The pages asked of the unlocker earlier are collected in lanes of their
+  // own: one that is there downloads in a second or two, one still coming
+  // answers at once, and neither waits behind a store's minute-long requests.
+  const collects: DueRow[] = [];
   for (const r of leads) {
     if (scraperTurn(r)) continue;
+    if (isLaterJob(r.job_id)) { collects.push(r); continue; }
     const h = (r.host ?? "").replace(/^www\./, "");
     if (!byHost.has(h)) byHost.set(h, []);
     byHost.get(h)!.push(r);
   }
+  // A page that does not come in the minute a request may last is asked for,
+  // to be collected by a later call; in a pass, Best Buy's and Home Depot
+  // Canada's are asked for straight away (LATER_FIRST). A read a person asked
+  // for waits its minute first: most pages come in it.
+  const laterMode = (r: DueRow): LaterMode => (asked || !LATER_FIRST.has(r.retailer) ? "after" : "first");
   const answers: Array<{ row: DueRow; o: Outcome }> = [];
   const scraped = checkScrapers(leads.filter(scraperTurn)).then((res) => { answers.push(...res); });
-  await Promise.all([scraped, ...[...byHost.entries()].map(async ([host, list]) => {
+  let nextCollect = 0;
+  const collectLane = async () => {
+    while (nextCollect < collects.length && Date.now() - started <= START_MS) {
+      const row = collects[nextCollect++];
+      answers.push({ row, o: await collectLater(row, deadline) });
+    }
+  };
+  await Promise.all([scraped, ...Array.from({ length: LATER_LANES }, collectLane), ...[...byHost.entries()].map(async ([host, list]) => {
     const unlocker = !routeFor(list[0].retailer, host).every((m) => m === "direct");
     // 3 lanes per store through an unlocker (slow stores — Home Depot Canada,
     // Aquarina — take 30–60 s a page; 2 lanes left them at ~100 pages an hour).
@@ -1817,7 +1970,7 @@ async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean;
     const lane = async () => {
       while (next < list.length && Date.now() - started <= START_MS) {
         const row = list[next++];
-        const o = await checkRow(row, deadline);
+        const o = await checkRow(row, deadline, laterMode(row));
         answers.push({ row, o });
         await new Promise((ok) => setTimeout(ok, pace));
       }
@@ -2219,20 +2372,50 @@ const dailyKind = (r: DailyRow): DailyKind | null =>
     : r.sku_check === "listing" ? "other_finish"
     : null;
 
-async function dailyReread(opts: { dryRun?: boolean; asOf?: string } = {}) {
+// The Broken and the Out of stock links are also read at 10 AM and at 2 PM,
+// every day (user, 2026-11-27: "agregar una relectura a las 10am y a las 2pm,
+// solo para aquellos productos que salen como broken … y para los que salen
+// OOS"), so a link whose store has the product again, or whose page is back,
+// is on the Stylish pages within hours instead of at the next 1 AM read. Mode
+// "midday-reread" (cron where-to-buy-midday-reread; the calls at 10 AM and 2
+// PM Eastern run): those links are made due and the usual check batches open
+// them.
+//   - Broken: all of them. Out of stock: the daily read's own rule — only
+//     where we have stock of the product in the store's country (with none
+//     there is nothing to sell; a product Odoo does not track is read). On
+//     2026-11-27: 192 Broken addresses, 196 sold out with stock of ours, and
+//     710 sold out with none, which keep to their passes.
+//   - Wrong product and Other finish stay with the 1 AM read: he asked for
+//     these two.
+//   - On pass days too, unlike the 1 AM read: by 10 AM the pass is hours old.
+//   - Not the stores ScraperAPI opens first (Overstock, BB&B, eBay): the
+//     month's credits are paced for their passes, as in the problems' read.
+//   - Not a link read in the last 2 hours (a person's Read again, a deal's read).
+const MIDDAY_REREAD_KEY = "where_to_buy_midday_reread";
+const MIDDAY_HOURS = [10, 14];      // Eastern
+const MIDDAY_FRESH_MS = 2 * 3600e3; // a link read since then is not read again
+
+// Which links a read of the ones that need attention takes.
+interface AttentionPlan { key: string; label: string; kinds: DailyKind[]; onPassDays: boolean; freshMs: number; scraperApiStores: boolean }
+const DAILY_PLAN: AttentionPlan = { key: DAILY_REREAD_KEY, label: "daily read", kinds: ["broken", "wrong", "other_finish", "sold_out"], onPassDays: false, freshMs: DAILY_FRESH_MS, scraperApiStores: true };
+const MIDDAY_PLAN: AttentionPlan = { key: MIDDAY_REREAD_KEY, label: "midday read", kinds: ["broken", "sold_out"], onPassDays: true, freshMs: MIDDAY_FRESH_MS, scraperApiStores: false };
+const dailyReread = (opts: { dryRun?: boolean; asOf?: string } = {}) => attentionReread(DAILY_PLAN, opts);
+const middayReread = (opts: { dryRun?: boolean } = {}) => attentionReread(MIDDAY_PLAN, opts);
+
+async function attentionReread(plan: AttentionPlan, opts: { dryRun?: boolean; asOf?: string } = {}) {
   const started = new Date();
   const now = started.toISOString();
-  const recent = new Date(started.getTime() - DAILY_FRESH_MS).toISOString();
+  const recent = new Date(started.getTime() - plan.freshMs).toISOString();
   // `asOf` (a dry run): the set of that day of the week, whatever is due today.
   const weekday = opts.asOf ? new Date(`${opts.asOf}T12:00:00Z`).getUTCDay() : eastern(started).weekday;
   const rows = await restAll<DailyRow>(
     "where_to_buy_links?select=id,sku,retailer,market,url,verdict,sku_check,in_stock,next_check_at,checked_at&url=not.is.null"
     + "&or=(verdict.eq.broken,and(verdict.eq.ok,sku_check.in.(variant,other,listing)),and(verdict.eq.ok,in_stock.is.false))&order=id",
   );
-  const kinds = rows.map((r) => ({ r, kind: dailyKind(r) })).filter((x): x is { r: DailyRow; kind: DailyKind } => x.kind !== null);
+  const kinds = rows.map((r) => ({ r, kind: dailyKind(r) })).filter((x): x is { r: DailyRow; kind: DailyKind } => x.kind !== null && plan.kinds.includes(x.kind));
   const stock = await ownStock(kinds.filter((x) => x.kind === "sold_out").map((x) => x.r.sku));
   const stores: Record<string, { broken: number; wrong: number; other_finish: number; sold_out: number; rows: number; pages: number }> = {};
-  const leftOut = { no_stock_of_ours: 0, pass_day: 0, already_due: 0, just_read: 0 };
+  const leftOut = { no_stock_of_ours: 0, pass_day: 0, scraperapi_store: 0, already_due: 0, just_read: 0 };
   const due: DailyRow[] = [];
   const pages = new Map<string, Set<string>>();
   for (const { r, kind } of kinds) {
@@ -2240,7 +2423,8 @@ async function dailyReread(opts: { dryRun?: boolean; asOf?: string } = {}) {
       const units = r.market ? stock.get(stockKey(r.sku, r.market)) : undefined;
       if (units !== undefined && units <= 0) { leftOut.no_stock_of_ours += 1; continue; }
     }
-    if (passWeekdays(r.retailer).includes(weekday)) { leftOut.pass_day += 1; continue; }
+    if (!plan.scraperApiStores && SCRAPERAPI_FIRST.has(r.retailer)) { leftOut.scraperapi_store += 1; continue; }
+    if (!plan.onPassDays && passWeekdays(r.retailer).includes(weekday)) { leftOut.pass_day += 1; continue; }
     if (!opts.asOf && (!r.next_check_at || r.next_check_at <= now)) { leftOut.already_due += 1; continue; }
     if (!opts.asOf && r.checked_at && r.checked_at > recent) { leftOut.just_read += 1; continue; }
     due.push(r);
@@ -2254,7 +2438,7 @@ async function dailyReread(opts: { dryRun?: boolean; asOf?: string } = {}) {
   for (const retailer of SCRAPERAPI_FIRST) credits += (pages.get(retailer)?.size ?? 0) * (SCRAPERAPI_OPTIONS[retailer]?.credits ?? 10);
   credits = Math.min(credits, DAILY_SCRAPERAPI_MAX);
   if (!opts.dryRun) {
-    await addToScraperAllowance(credits);
+    if (plan.scraperApiStores) await addToScraperAllowance(credits);
     for (const ids of chunk(due.map((r) => r.id), 100)) {
       await rest(`where_to_buy_links?id=${inList(ids)}`, { method: "PATCH", body: JSON.stringify({ next_check_at: now }) });
     }
@@ -2270,9 +2454,9 @@ async function dailyReread(opts: { dryRun?: boolean; asOf?: string } = {}) {
     await rest("app_settings?on_conflict=key", {
       method: "POST",
       headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-      body: JSON.stringify({ key: DAILY_REREAD_KEY, value: report, updated_at: now }),
+      body: JSON.stringify({ key: plan.key, value: report, updated_at: now }),
     });
-    console.log(`[where-to-buy] daily read: ${report.pages} pages (${report.broken} broken, ${report.wrong} wrong, ${report.other_finish} other finish, ${report.sold_out_we_have} sold out with stock of ours)`);
+    console.log(`[where-to-buy] ${plan.label}: ${report.pages} pages (${report.broken} broken, ${report.wrong} wrong, ${report.other_finish} other finish, ${report.sold_out_we_have} sold out with stock of ours)`);
   }
   return { dryRun: Boolean(opts.dryRun), ...report };
 }
@@ -3041,6 +3225,17 @@ Deno.serve(async (req) => {
       }
       if (!dryRun && !(await maySpend(kind, req))) return json({ error: "Only admins and editors can have the store pages read again" }, 403);
       return json({ ok: true, ...(await dailyReread({ dryRun, asOf: dryRun && typeof body.asOf === "string" ? body.asOf : undefined })) });
+    }
+    if (mode === "midday-reread") {
+      // The cron fires at 14:00, 15:00, 18:00 and 19:00 UTC every day; the
+      // calls at 10 AM and 2 PM Eastern (EDT or EST) run. A dry run only
+      // counts; { force: true } runs it at another hour.
+      const dryRun = body.dryRun === true;
+      if (kind === "cron" && !dryRun && body.force !== true && !MIDDAY_HOURS.includes(eastern(new Date()).hour)) {
+        return json({ ok: true, skipped: "runs at 10 AM and 2 PM Eastern" });
+      }
+      if (!dryRun && !(await maySpend(kind, req))) return json({ error: "Only admins and editors can have the store pages read again" }, 403);
+      return json({ ok: true, ...(await middayReread({ dryRun })) });
     }
     if (mode === "reread") {
       // body: { retailer, skus, since? } — "Read again": on Price Alignment (a
