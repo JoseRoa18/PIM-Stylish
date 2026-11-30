@@ -35,6 +35,9 @@ const ODOO_REASON = {
   volume_unit: 'Odoo’s volume is not in m³',
   refused: 'Odoo gave an error',
 };
+// The websites of the Where to Buy panel, by the short names of its own switch
+// (a tile is narrow; the detail under it writes the names whole).
+const SITE_SHORT = { stylish_ca: 'Canada', stylish_us: 'USA', azuni_ca: 'Azuni' };
 const PROMOS_SHOWN = 5;
 const RELOAD_MS = 60_000;
 
@@ -79,6 +82,15 @@ function Tile({ section, active, panelId, onToggle, className = '' }) {
           </span>
         ))}
       </span>
+      {section.breakdown?.length > 0 && (
+        <span className="mt-2 flex flex-wrap gap-x-3 gap-y-0.5 text-label-md text-on-surface-variant">
+          {section.breakdown.map((b) => (
+            <span key={b.label} className="whitespace-nowrap">
+              {b.label} <span className="font-semibold tabular-nums text-on-surface">{b.value}</span>
+            </span>
+          ))}
+        </span>
+      )}
     </button>
   );
 }
@@ -239,9 +251,33 @@ function LinksPanel({ links }) {
     ...(links.broken > listed ? [{ label: 'Other stores', n: links.broken - listed }] : []),
   ];
   const max = Math.max(1, ...rows.map((r) => r.n));
+  // The Where to Buy panel counts website by website, so the same link is one
+  // on Stylish Canada and one on Stylish USA; the total above counts it once
+  // (user, 2026-11-27: 81 here against 72 and 70 there read as an error).
+  const sites = links.by_site ?? [];
   return (
     <>
-      <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-12 gap-y-3" aria-label="Broken links by store">
+      {sites.length > 0 && (
+        <div className="mb-6">
+          <ListHead title="By website" note="as the Where to Buy panel counts them" />
+          <ul className="mt-2 flex flex-wrap gap-x-10 gap-y-3" aria-label="Broken links by website">
+            {sites.map((s) => (
+              <li key={s.site} className="flex items-center gap-3">
+                <span
+                  className={`inline-flex items-center justify-center min-w-9 h-9 px-2 rounded-lg text-title-md font-semibold tabular-nums ${
+                    s.broken > 0 ? 'bg-error-container text-on-error-container' : 'bg-surface-container-high text-on-surface-variant'
+                  }`}
+                >
+                  {s.broken}
+                </span>
+                <span className="text-body-sm text-on-surface">{s.name}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {sites.length > 0 && <ListHead title="By store" note={`${count(links.broken ?? 0, 'link')}, each counted once`} />}
+      <ul className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-12 gap-y-3 ${sites.length > 0 ? 'mt-3' : ''}`} aria-label="Broken links by store">
         {rows.map((r) => (
           <li key={r.label}>
             <div className="flex items-center justify-between gap-2 text-label-md mb-1">
@@ -256,6 +292,7 @@ function LinksPanel({ links }) {
       </ul>
       <PanelFoot to="/listing-health?tab=where_to_buy" linkLabel="Open Where to Buy">
         Where to Buy links that no longer open the product. They stay off the websites until they are fixed.
+        {sites.length > 0 && ' A link that is on both Stylish websites is one link in the total.'}
       </PanelFoot>
     </>
   );
@@ -343,6 +380,7 @@ export default function WeeklyBriefingCard() {
       icon: Link2Off,
       tone: 'text-error',
       figures: [{ value: links.broken ?? 0, caption: 'links' }, { value: links.products ?? 0, caption: 'products' }],
+      breakdown: (links.by_site ?? []).map((s) => ({ label: SITE_SHORT[s.site] ?? s.name, value: s.broken })),
       panel: <LinksPanel links={links} />,
     },
     ...(odoo.waiting > 0

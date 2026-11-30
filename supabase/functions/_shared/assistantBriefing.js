@@ -11,7 +11,7 @@
 // 'assistant_briefing'. Its days run from today to six days ahead.
 import { promotionsOverview, restAll } from "./assistantTools.js";
 import { shiftDay } from "./promoCalendar.ts";
-import { wtbRetailer } from "./whereToBuy.js";
+import { WTB_SITES, wtbRetailer } from "./whereToBuy.js";
 
 // A deal's portals by the names people use.
 const PORTAL = {
@@ -23,7 +23,7 @@ const portalName = (key) => PORTAL[key] ?? String(key).replace(/_/g, " ");
 
 const TOP = 5;
 const LOW_DAYS = 21; // "running low": the stock lasts less than this at the 90-day pace
-const SITES = "stylish_ca,stylish_us,azuni_ca"; // the pages the PIM publishes (the dealers' price watch is not a page of ours)
+const SITES = WTB_SITES.map((s) => s.key).join(","); // the pages the PIM publishes (the dealers' price watch is not a page of ours)
 
 export async function buildBriefing(ctx) {
   const today = ctx.today;
@@ -33,7 +33,7 @@ export async function buildBriefing(ctx) {
     restAll(ctx, "product_inventory?select=market,sku,available,eta,warehouses"),
     restAll(ctx, "products?select=sku,model_name,is_obsolete,workflow_status"),
     promotionsOverview(ctx, { when: "current" }),
-    restAll(ctx, `where_to_buy_links?select=retailer,sku&site=in.(${SITES})&verdict=eq.broken`),
+    restAll(ctx, `where_to_buy_links?select=site,retailer,sku&site=in.(${SITES})&verdict=eq.broken`),
     restAll(ctx, "odoo_pending?select=sku,reason"),
   ]);
 
@@ -88,9 +88,15 @@ export async function buildBriefing(ctx) {
 
   // ── Where to Buy: broken links, one per product and store (the Canada and
   //    USA pages carry the same link). Walmart USA is not covered yet. ──
-  const links = new Set(broken.filter((l) => l.retailer !== "walmart_us").map((l) => `${l.retailer}|${l.sku}`));
+  const counted = broken.filter((l) => l.retailer !== "walmart_us");
+  const links = new Set(counted.map((l) => `${l.retailer}|${l.sku}`));
   const byStore = {};
   for (const key of links) byStore[key.split("|")[0]] = (byStore[key.split("|")[0]] ?? 0) + 1;
+  // The same links website by website, as the Where to Buy panel counts them
+  // (user, 2026-11-27: the card said 81 where the panel says 72 for Canada and
+  // 70 for the USA — "no están acorde". A link on both Stylish websites is one
+  // link in the total and one on each website here).
+  const bySite = WTB_SITES.map((s) => ({ site: s.key, name: s.label, broken: counted.filter((l) => l.site === s.key).length }));
 
   // ── waiting for Odoo ──
   const byReason = {};
@@ -105,6 +111,7 @@ export async function buildBriefing(ctx) {
     where_to_buy: {
       broken: links.size,
       products: new Set([...links].map((k) => k.split("|")[1])).size,
+      by_site: bySite,
       by_store: Object.entries(byStore).sort((a, b) => b[1] - a[1]).slice(0, TOP).map(([retailer, n]) => ({ retailer, store: wtbRetailer(retailer)?.label ?? retailer, broken: n })),
     },
     odoo: { waiting: pending.length, by_reason: byReason },
