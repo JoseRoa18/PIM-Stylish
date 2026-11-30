@@ -13,6 +13,15 @@
 //     Buy, Walmart) = what Listing Health reads from the store itself — the
 //     product's row of that channel in computeListingHealth(), or the
 //     channel's list of products left out as switched off (not listed);
+//   - on Wayfair a working link to the product's own page says it too (user,
+//     2026-11-30: A-02 read "Not listed" on Wayfair Canada with its page live —
+//     "sí lo están"). The PIM's listing id there is the id of ONE supplier
+//     account, and Wayfair.ca also sells what only the USA account lists: 55
+//     of the 60 products without a Wayfair Canada id had a page the PIM had
+//     read as live and as that product. Only the brand's supplier sells on
+//     Wayfair, so the page is our listing. Not so on Walmart or Best Buy,
+//     where a page can be another seller's or outlive our offer: there the
+//     store's own list stays the only word;
 //   - any other (Amazon, Home Depot, Rona, Lowe's, Menards, BB&B / Overstock)
 //     = its id in the PIM (Aliases, the Amazon seller SKUs) or a Where to Buy
 //     link to its page there that is not Broken. A product whose only sign is
@@ -50,11 +59,12 @@ export const isCoverageStatus = (key) => Object.hasOwn(STATUS_LABEL, key);
 //   retailers  the Where to Buy stores that are this marketplace
 //   idName     what its id is called
 //   prices     the product columns that hold its prices there: having one is a sign of a listing
+//   pageCounts a connected store where a working link to the product's page also says it is listed
 const SOURCES = {
   wix_sinksdirect_ca: { health: 'wix', retailers: ['sinksdirect_ca'] },
   wix_stylish_ca: { health: 'wix_stylish_ca' },
   wix_azuni_ca: { health: 'wix_azuni_ca' },
-  wayfair_ca: { health: 'wayfair', idField: 'wayfair_item_group_id', idName: 'Listing', retailers: ['wayfair_ca'] },
+  wayfair_ca: { health: 'wayfair', idField: 'wayfair_item_group_id', idName: 'Listing', retailers: ['wayfair_ca'], pageCounts: true },
   bestbuy: { health: 'bestbuy', alias: 'Best Buy CA', idName: 'Product id', retailers: ['bestbuy_ca'] },
   walmart_ca: { health: 'walmart_ca', alias: 'Walmart CA', idName: 'Walmart SKU', retailers: ['walmart_ca'] },
   amazon_ca: { amazon: 'ca', idName: 'Seller SKU', retailers: ['amazon_ca'] },
@@ -62,7 +72,7 @@ const SOURCES = {
   rona: { alias: 'Rona', idName: 'Article #', retailers: ['rona'] },
   wix_sinksdirect_us: { health: 'wix_sinksdirect_us', retailers: ['sinksdirect_us'] },
   wix_stylish_us: { health: 'wix_stylish_us' },
-  wayfair_us: { health: 'wayfair_usa', idField: 'wayfair_usa_item_group_id', idName: 'Listing', retailers: ['wayfair_us'] },
+  wayfair_us: { health: 'wayfair_usa', idField: 'wayfair_usa_item_group_id', idName: 'Listing', retailers: ['wayfair_us'], pageCounts: true },
   walmart_us: { health: 'walmart_us', alias: 'Walmart US', idName: 'Walmart SKU', retailers: ['walmart_us'] },
   amazon_us: { amazon: 'us', idName: 'Seller SKU', retailers: ['amazon_us'] },
   homedepot_us: { alias: 'Home Depot US', idName: 'Item #', retailers: ['homedepot_us'] },
@@ -110,7 +120,7 @@ export const coverageColumn = (key) => COVERAGE_COLUMNS.find((c) => c.key === ke
 
 /** What the evidence reads need: alias names, and the stores whose link is a sign of a listing. */
 export const COVERAGE_ALIAS_NAMES = [...new Set(COVERAGE_COLUMNS.map((c) => c.alias).filter(Boolean))];
-export const COVERAGE_LINK_RETAILERS = [...new Set(COVERAGE_COLUMNS.filter((c) => !c.connected).flatMap((c) => c.retailers))];
+export const COVERAGE_LINK_RETAILERS = [...new Set(COVERAGE_COLUMNS.filter((c) => !c.connected || c.pageCounts).flatMap((c) => c.retailers))];
 export const COVERAGE_PAGE_RETAILERS = [...new Set(COVERAGE_COLUMNS.flatMap((c) => c.retailers))];
 
 const key2 = (a, b) => `${a}\u0000${b}`;
@@ -237,6 +247,13 @@ export function buildCoverage({ products = [], byMarketplace = {}, evidence = {}
         isListed = store.listed;
         note = store.note ?? null;
         by = isListed ? 'store' : null;
+        // Its own page works there (Wayfair): it is listed, under a listing
+        // the PIM holds no id for. A link that opens another product says nothing.
+        if (col.pageCounts && isListed === false && working.some((x) => !x.wrong)) {
+          isListed = true;
+          by = 'link';
+          note = `The PIM has no ${col.idName.toLowerCase()} id for it there`;
+        }
       } else {
         // A price the PIM keeps for that marketplace (Costco): it sells there.
         const priced = (col.prices ?? []).some((field) => Number(raw[field]) > 0);

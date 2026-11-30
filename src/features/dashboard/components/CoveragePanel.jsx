@@ -287,8 +287,9 @@ export default function CoveragePanel({ products, byMarketplace, loading, error 
           <li className="inline-flex items-center gap-1.5"><span className="inline-flex w-4 justify-center"><Shape status="not_sold" /></span> Not sold (the store does not carry the brand)</li>
         </ul>
         <p className="mt-2 text-body-sm text-on-surface-variant">
-          Press a marketplace to list the products not listed there; press it again for every product. A store the PIM is connected to says it itself;
-          for the others a product counts as listed when the PIM has its id there or a working link to its page — and at Costco, when it has a Costco price.
+          Press a marketplace to list the products not listed there; press it again for every product. A store the PIM is connected to says it itself
+          — on Wayfair, a working link to the product's page counts too; for the others a product counts as listed when the PIM has its id there or
+          a working link to its page — and at Costco, when it has a Costco price.
         </p>
       </section>
 

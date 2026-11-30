@@ -24,7 +24,7 @@ export const coverageFileName = (date) => `Stylish_PIM_Marketplace_Coverage_${da
 // A marketplace known by its prices (Costco): the PIM keeps no page link for it.
 const byPrice = (c) => Boolean(c.prices?.length);
 const howKnown = (c) => (c.connected
-  ? 'The store itself (the PIM is connected to it)'
+  ? (c.pageCounts ? 'The store itself (the PIM is connected to it), or a working link to the product\'s page there' : 'The store itself (the PIM is connected to it)')
   : byPrice(c)
     ? 'Its price there in the PIM (Pricing), or its id (Aliases)'
     : 'Its id in the PIM (Aliases) or a working page link (Where to Buy)');
@@ -147,6 +147,7 @@ export function coverageSheets({ rows, labels, date, leftOut = 0 }) {
         formats: ['topic', 'wrap'],
         rows: [
           [columns.filter((c) => c.connected).map((c) => c.label).join(', '), 'The PIM is connected to these: the store\'s own list says whether the product is there.'],
+          ...(columns.some((c) => c.pageCounts) ? [[columns.filter((c) => c.pageCounts).map((c) => c.label).join(', '), 'On these a link to the product\'s own page that works (its Where to Buy tab) also counts: the PIM\'s listing id is the id of one supplier account, and the store also sells what the other account lists. Such a product is Listed with the note that the PIM has no listing id for it there.']] : []),
           [columns.filter((c) => !c.connected && !byPrice(c)).map((c) => c.label).join(', '), 'The PIM is not connected to these. A product counts as listed when the PIM has its id there (the product\'s Aliases tab) or a link to its page there that works (its Where to Buy tab). A product whose only sign is a broken link counts as not listed.'],
           ...columns.filter(byPrice).map((c) => [c.label, 'The PIM is not connected to it and keeps no page link for it. A product counts as listed when the PIM has a price for it there (the product\'s Pricing tab) or its id there (its Aliases tab). It has no switch: no product is ever "Switched off" there.']),
         ],
