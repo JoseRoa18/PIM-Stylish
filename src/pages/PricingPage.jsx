@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import FilterDropdown from '@/features/products/components/FilterDropdown';
 import ObsoleteBadge from '@/features/products/components/ObsoleteBadge';
-import { getStockFor, refreshInventory, describeInventoryPull, describeStock, stockAge, arrivalText } from '@/features/pricing/api/inventory';
+import { getStockFor, refreshInventory, describeInventoryPull, describeStock, stockAge, arrivalText, onOrder } from '@/features/pricing/api/inventory';
 import { getSalesFor } from '@/features/pricing/api/sales';
 // Icon DATA (vanilla lucide) for MorphIcon — it animates the strokes between
 // the two shapes instead of swapping elements.
@@ -169,6 +169,27 @@ const PROMO_COST_META = {
 };
 const costMeta = (slug) =>
   PROMO_COST_META[slug] ?? { label: slug, unit: slug.endsWith('_usd') ? 'USD' : 'CAD', market: slug.includes('usd') && !slug.includes('_ca_') ? 'us' : 'ca' };
+// A cost column's title on its two lines, as narrow as it can be: "Cost ·
+// label" cut where the longer line is shortest. A line ends after a slash or
+// a space, never inside a name of a slash list ("HD USA" stays together).
+function costHeaderLines(label) {
+  const parts = label.includes(' / ')
+    ? label.split(' / ').map((part, i, all) => (i < all.length - 1 ? `${part} /` : part))
+    : label.split(' ');
+  const words = ['Cost ·', ...parts];
+  let best = null;
+  for (let i = 1; i < words.length; i += 1) {
+    const lines = [words.slice(0, i).join(' '), words.slice(i).join(' ')];
+    const longest = Math.max(lines[0].length, lines[1].length);
+    if (!best || longest < best.longest) best = { lines, longest };
+  }
+  // alone on its line, "Cost" needs no dot after it
+  return best.lines.map((line) => (line === 'Cost ·' ? 'Cost' : line));
+}
+// The full day of an Odoo date, for a tooltip ("Nov 27, 2026").
+const fullDay = (ymd) => (/^\d{4}-\d{2}-\d{2}$/.test(ymd ?? '')
+  ? new Date(`${ymd}T12:00:00`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+  : String(ymd ?? ''));
 
 const fmt = (v) => (v == null ? '—' : `$${Number(v).toFixed(2)}`);
 // What stops a promotion file, one after another (each names its row or SKU).
@@ -1936,9 +1957,10 @@ function PromotionCard({ promo, canEdit, confirm, onChanged, open = false, onTog
   // The table's order (user, 2026-11-12: "al hacerle click al header …
   // mayor a menor o menor a mayor"): { key, dir } — null = the list's own
   // order. A click on a header sorts by it (numbers high to low first, the
-  // SKU A to Z), a second one turns it round, a third gives the list back.
+  // SKU A to Z, the ETA the soonest first), a second one turns it round, a
+  // third gives the list back.
   const [sort, setSort] = useState(null);
-  const onSort = (key) => setSort((now) => nextSort(now, key, key === 'sku' ? 'asc' : 'desc'));
+  const onSort = (key) => setSort((now) => nextSort(now, key, key === 'sku' || key === 'eta' ? 'asc' : 'desc'));
   // The products ticked in the table (user, 2026-11-26: "check box para
   // seleccionar los productos en las promociones y poder eliminarlos o lo que
   // sea"): the SKUs of the list shown. It is kept while the list is filtered
@@ -2496,12 +2518,14 @@ function PromotionCard({ promo, canEdit, confirm, onChanged, open = false, onTog
               },
               regular: (r) => mapBySku?.[r.sku]?.[stylishEvent ? msrpKey : mapKey],
               stock: (r) => stockOf(r)?.available,
+              // Odoo's date as it is stored (YYYY-MM-DD): it sorts as a word
+              eta: (r) => onOrder(stockOf(r))?.date,
               sold: (r) => (salesByMarket ? salesOf(r)?.units_90 ?? 0 : null),
             };
             const costSort = sort?.key.startsWith('cost:') ? sort.key.slice(5) : null;
             // (a cost column of the other country's tab sorts nothing here)
             const sortBy = !sort ? null : costSort ? (costKeys.includes(costSort) ? (r) => r.promo_costs?.[costSort] : null) : sortValues[sort.key];
-            const shownRows = sortBy ? sortRows(visibleRows, sortBy, sort.dir, { text: sort.key === 'sku' }) : visibleRows;
+            const shownRows = sortBy ? sortRows(visibleRows, sortBy, sort.dir, { text: sort.key === 'sku' || sort.key === 'eta' }) : visibleRows;
             // The tab labels count each market's list, the very rows its
             // table shows (until 2026-11-11 they counted the rows with a
             // price, so a list of 71 read "USA 40" over a table of 71).
@@ -2734,7 +2758,7 @@ function PromotionCard({ promo, canEdit, confirm, onChanged, open = false, onTog
                               some are); as narrow as its box, so the columns
                               keep their room. */}
                           <th
-                            className="sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant pl-3 pr-1 py-2.5 w-px"
+                            className="sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant pl-3 pr-1 py-2.5 w-px align-bottom"
                             title={allShownPicked ? 'Unselect the products shown' : filtering ? 'Select the products shown' : 'Select every product'}
                           >
                             <Checkbox
@@ -2746,16 +2770,21 @@ function PromotionCard({ promo, canEdit, confirm, onChanged, open = false, onTog
                             />
                           </th>
                           <SortTh sortKey="sku" sort={sort} onSort={onSort} align="left">SKU</SortTh>
-                          <SortTh sortKey="promo" sort={sort} onSort={onSort} title={stylishEvent ? "The price the store shows during the event: the MSRP with the event's discount" : undefined}>{stylishEvent ? 'Promo MSRP' : 'Promo MAP'}</SortTh>
-                          <SortTh sortKey="regular" sort={sort} onSort={onSort}>{stylishEvent ? 'Regular MSRP' : 'Regular MAP'}</SortTh>
+                          {/* The titles sit on two lines (user, 2026-11-30: the
+                              columns were as wide as their titles — "si es
+                              necesario que sea más grueso el header … no hay
+                              problema"), so a column is as wide as its numbers. */}
+                          <SortTh sortKey="promo" sort={sort} onSort={onSort} title={stylishEvent ? "The price the store shows during the event: the MSRP with the event's discount" : undefined}>Promo<br />{stylishEvent ? 'MSRP' : 'MAP'}</SortTh>
+                          <SortTh sortKey="regular" sort={sort} onSort={onSort}>Regular<br />{stylishEvent ? 'MSRP' : 'MAP'}</SortTh>
                           <SortTh sortKey="stock" sort={sort} onSort={onSort} title={market === 'ca' ? 'Units available for use in Canada (Odoo, warehouse CBG)' : 'Units available for use in the USA (Odoo, warehouse ATL)'}>Stock</SortTh>
-                          <SortTh sortKey="sold" sort={sort} onSort={onSort} title={`Units sold in ${market === 'ca' ? 'Canada' : 'the USA'} in the last 90 days, every marketplace (Odoo)`}>Sold 90 d</SortTh>
+                          <SortTh sortKey="eta" sort={sort} onSort={onSort} title={`When Odoo expects the next purchase order of the product in ${market === 'ca' ? 'Canada' : 'the USA'} (its Expected Arrival)`}>ETA</SortTh>
+                          <SortTh sortKey="sold" sort={sort} onSort={onSort} title={`Units sold in ${market === 'ca' ? 'Canada' : 'the USA'} in the last 90 days, every marketplace (Odoo)`}>Sold<br />90 d</SortTh>
                           {costKeys.map((k) => {
                             const m = costMeta(k);
+                            const [first, second] = costHeaderLines(m.unit !== (market === 'ca' ? 'CAD' : 'USD') ? `${m.label} (${m.unit})` : m.label);
                             return (
                               <SortTh key={k} sortKey={`cost:${k}`} sort={sort} onSort={onSort}>
-                                Cost · {m.label}
-                                {m.unit !== (market === 'ca' ? 'CAD' : 'USD') && ` (${m.unit})`}
+                                {first}<br />{second}
                               </SortTh>
                             );
                           })}
@@ -2815,6 +2844,29 @@ function PromotionCard({ promo, canEdit, confirm, onChanged, open = false, onTog
                                     title={describeStock(s, market)}
                                   >
                                     {s ? s.available : '—'}
+                                  </td>
+                                );
+                              })()}
+                              {(() => {
+                                // When Odoo expects more: the day of the next
+                                // open purchase order. A day already past in
+                                // Odoo keeps its date and says it is late (a
+                                // mark and words, not a colour alone).
+                                const o = onOrder(stockOf(r));
+                                if (!o) {
+                                  return (
+                                    <td className="px-1.5 last:pr-3 py-2 text-right text-on-surface-variant/60" title={stockOf(r) ? 'Nothing on order in Odoo' : undefined}>—</td>
+                                  );
+                                }
+                                const units = o.qty != null ? `${o.qty} on order · ` : '';
+                                return (
+                                  <td
+                                    className="px-1.5 last:pr-3 py-2 text-right text-on-surface-variant tabular-nums whitespace-nowrap"
+                                    title={o.late ? `${units}was due ${fullDay(o.date)} — late in Odoo` : `${units}expected ${fullDay(o.date)}`}
+                                  >
+                                    {o.late && <AlertTriangle className="inline w-3 h-3 mr-1 align-[-1px]" aria-hidden="true" />}
+                                    {o.day}
+                                    {o.late && <span className="sr-only"> (late in Odoo)</span>}
                                   </td>
                                 );
                               })()}
@@ -2895,7 +2947,7 @@ function SortTh({ sortKey, sort, onSort, align = 'right', title, children }) {
     <th
       aria-sort={ariaSort(sort, sortKey)}
       title={title}
-      className={`sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant px-1.5 last:pr-3 py-2.5 font-medium whitespace-nowrap ${right ? 'text-right' : 'text-left'}`}
+      className={`sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant px-1.5 last:pr-3 py-2.5 font-medium whitespace-nowrap align-bottom leading-tight ${right ? 'text-right' : 'text-left'}`}
     >
       <SortButton active={sort?.key === sortKey} dir={sort?.dir} right={right} onClick={() => onSort(sortKey)}>{children}</SortButton>
     </th>
