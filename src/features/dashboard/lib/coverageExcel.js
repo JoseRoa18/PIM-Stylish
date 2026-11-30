@@ -17,13 +17,17 @@ const FILL = { listed: 'E6F4EA', not_listed: 'FDE7E9', off: 'ECEFF1', not_sold: 
 const STATUS_KEY = new Map(COVERAGE_STATUSES.map((s) => [s.label, s.key]));
 const MARKET_LABEL = Object.fromEntries(COVERAGE_MARKETS.map((m) => [m.key, m.label]));
 const BAND = { product: '1F3864', ca: 'B71C1C', us: '01579B', totals: '455A64', where: '1E5631' };
-const KNOWN_BY = { store: 'The store itself', id: 'Its id in the PIM', link: 'Its page link in the PIM' };
+const KNOWN_BY = { store: 'The store itself', id: 'Its id in the PIM', link: 'Its page link in the PIM', price: 'Its price there in the PIM' };
 
 export const coverageFileName = (date) => `Stylish_PIM_Marketplace_Coverage_${date}.xlsx`;
 
+// A marketplace known by its prices (Costco): the PIM keeps no page link for it.
+const byPrice = (c) => Boolean(c.prices?.length);
 const howKnown = (c) => (c.connected
   ? 'The store itself (the PIM is connected to it)'
-  : 'Its id in the PIM (Aliases) or a working page link (Where to Buy)');
+  : byPrice(c)
+    ? 'Its price there in the PIM (Pricing), or its id (Aliases)'
+    : 'Its id in the PIM (Aliases) or a working page link (Where to Buy)');
 
 /**
  * @param rows     the coverage rows to write (buildCoverage, obsolete ones in or out as on the page)
@@ -143,7 +147,8 @@ export function coverageSheets({ rows, labels, date, leftOut = 0 }) {
         formats: ['topic', 'wrap'],
         rows: [
           [columns.filter((c) => c.connected).map((c) => c.label).join(', '), 'The PIM is connected to these: the store\'s own list says whether the product is there.'],
-          [columns.filter((c) => !c.connected).map((c) => c.label).join(', '), 'The PIM is not connected to these. A product counts as listed when the PIM has its id there (the product\'s Aliases tab) or a link to its page there that works (its Where to Buy tab). A product whose only sign is a broken link counts as not listed.'],
+          [columns.filter((c) => !c.connected && !byPrice(c)).map((c) => c.label).join(', '), 'The PIM is not connected to these. A product counts as listed when the PIM has its id there (the product\'s Aliases tab) or a link to its page there that works (its Where to Buy tab). A product whose only sign is a broken link counts as not listed.'],
+          ...columns.filter(byPrice).map((c) => [c.label, 'The PIM is not connected to it and keeps no page link for it. A product counts as listed when the PIM has a price for it there (the product\'s Pricing tab) or its id there (its Aliases tab). It has no switch: no product is ever "Switched off" there.']),
         ],
       },
       {
@@ -152,7 +157,7 @@ export function coverageSheets({ rows, labels, date, leftOut = 0 }) {
         formats: ['topic', 'wrap'],
         rows: [
           ['Marketplace ID', 'The product\'s own code on that marketplace, where the PIM has one: its listing id, item or article number, or seller SKU.'],
-          ['Known By', 'What says the product is listed: the store itself, its id in the PIM, or its page link in the PIM.'],
+          ['Known By', 'What says the product is listed: the store itself, its id in the PIM, its page link in the PIM, or its price there in the PIM.'],
           ['Note', 'What to look at: hidden on the store, offer inactive, not published, a broken page link, a link that opens another product, or a product listed although it is switched off in the PIM.'],
           ['Page', 'The product\'s page on that marketplace, where the PIM keeps its link.'],
           ['Listed On / Not Listed On', 'On how many marketplaces the product is listed, and on how many it is still missing.'],
@@ -164,7 +169,7 @@ export function coverageSheets({ rows, labels, date, leftOut = 0 }) {
         formats: ['topic', 'wrap'],
         rows: [
           ['Archived products', 'They are left out.'],
-          ['Costco, Lowe\'s Canada and the dealers', 'They are not marketplaces the PIM keeps a switch for.'],
+          ['Lowe\'s Canada and the dealers', 'The PIM holds nothing about a listing there: Lowes.ca no longer exists, and the dealers are stores of the Where to Buy pages, not marketplaces the company lists on.'],
         ],
       },
     ],

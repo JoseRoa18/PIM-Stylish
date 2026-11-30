@@ -268,7 +268,8 @@ export default function CoveragePanel({ products, byMarketplace, loading, error 
           {COVERAGE_MARKETS.map((m) => (
             <div key={m.key} role="group" aria-label={`${m.label}: products not listed, by marketplace`}>
               <h3 className="text-label-md font-semibold uppercase tracking-wider text-on-surface-variant mb-2">{m.label}</h3>
-              <div className="grid grid-cols-3 @2xl:grid-cols-5 @5xl:grid-cols-9 gap-2">
+              {/* Ten across from a wide card: Canada has ten tiles, and the USA's nine line up under them. */}
+              <div className="grid grid-cols-3 @2xl:grid-cols-5 @5xl:grid-cols-10 gap-2">
                 {summary.filter((s) => s.market === m.key).map((s) => {
                   const active = marketplace === s.key && status === 'not_listed';
                   return <Tile key={s.key} s={s} active={active} onPick={() => setFilters(active ? { mk: null, status: null } : { mk: s.key, status: 'not_listed' })} />;
@@ -287,7 +288,7 @@ export default function CoveragePanel({ products, byMarketplace, loading, error 
         </ul>
         <p className="mt-2 text-body-sm text-on-surface-variant">
           Press a marketplace to list the products not listed there; press it again for every product. A store the PIM is connected to says it itself;
-          for the others a product counts as listed when the PIM has its id there or a working link to its page.
+          for the others a product counts as listed when the PIM has its id there or a working link to its page — and at Costco, when it has a Costco price.
         </p>
       </section>
 
@@ -530,7 +531,7 @@ function MarketplaceList({ column, rows }) {
                 <td className="px-3 py-2 text-on-surface-variant hidden md:table-cell">{CATEGORY_LABEL.get(r.category) ?? r.category ?? ''}</td>
                 <td className="px-3 py-2"><StatusChip cell={cell} /></td>
                 <td className="px-3 py-2 text-on-surface break-words">{cell.idText ?? ''}</td>
-                <td className="px-3 py-2 text-on-surface-variant">{cell.note ?? (cell.status === 'listed' && cell.by === 'link' ? 'Known by its page link' : '')}</td>
+                <td className="px-3 py-2 text-on-surface-variant">{cell.note ?? (cell.status !== 'listed' ? '' : cell.by === 'link' ? 'Known by its page link' : cell.by === 'price' ? 'Known by its price there' : '')}</td>
                 <td className="px-3 py-2 text-right"><PageLink url={cell.url} sku={r.sku} label={column.label} /></td>
               </tr>
             );

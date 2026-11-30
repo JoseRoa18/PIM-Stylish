@@ -15,7 +15,15 @@
 //   - any other (Amazon, Home Depot, Rona, Lowe's, Menards, BB&B / Overstock)
 //     = its id in the PIM (Aliases, the Amazon seller SKUs) or a Where to Buy
 //     link to its page there that is not Broken. A product whose only sign is
-//     a Broken link is not listed, and its note says so.
+//     a Broken link is not listed, and its note says so;
+//   - Costco Canada (user, 2026-11-30: "Agrega las columnas de Costco…", and,
+//     asked what counts there, "Tener precio de Costco"): the PIM keeps no id
+//     and no page link for Costco, only the prices it sells at, so a product
+//     with a Costco price counts as listed — and so would one with a Costco id
+//     in Aliases. Costco is not a marketplace of the registry: it has no
+//     switch, so no product is ever "switched off" there. Lowe's Canada has no
+//     column: asked in the same breath, the user left it out (Lowes.ca no
+//     longer exists, and the PIM holds nothing for it).
 //
 // Pure: the reads are in api/coverage.js. Nothing here says when or how a
 // store or a link was read (standing rule).
@@ -40,6 +48,7 @@ export const isCoverageStatus = (key) => Object.hasOwn(STATUS_LABEL, key);
 //   amazon     its market in amazon_links
 //   retailers  the Where to Buy stores that are this marketplace
 //   idName     what its id is called
+//   prices     the product columns that hold its prices there: having one is a sign of a listing
 const SOURCES = {
   wix_sinksdirect_ca: { health: 'wix', retailers: ['sinksdirect_ca'] },
   wix_stylish_ca: { health: 'wix_stylish_ca' },
@@ -59,12 +68,23 @@ const SOURCES = {
   lowes_us: { alias: "Lowe's US", idName: 'Item #', retailers: ['lowes_us'] },
   menards: { alias: 'Menards', idName: 'SKU', retailers: ['menards'] },
   bbb: { alias: 'BB&B / Overstock', idName: 'SKU', retailers: ['bbb_us', 'overstock_us'] },
+  costco_ca: {
+    alias: 'Costco',
+    idName: 'Item #',
+    prices: ['map_usd_costco', 'map_usd_costco_orange', 'map_usd_costco_purple', 'cost_usd_costco', 'cost_usd_costco_orange', 'cost_usd_costco_purple'],
+  },
 };
 
 const RETAILER_LABEL = { bbb_us: 'Bed Bath & Beyond', overstock_us: 'Overstock' };
 
-/** The columns of the view: the marketplaces registry, Canada then USA. */
-export const COVERAGE_COLUMNS = MARKETPLACES
+// A marketplace with a column here and no entry in the registry: the PIM keeps
+// no switch for it (nothing is sent there), only what it knows of its listings.
+const WITHOUT_A_SWITCH = [
+  { key: 'costco_ca', label: 'Costco Canada', monogram: 'CO', market: 'ca' },
+];
+
+/** The columns of the view: the marketplaces registry and the ones without a switch, Canada then USA. */
+export const COVERAGE_COLUMNS = [...MARKETPLACES, ...WITHOUT_A_SWITCH]
   .filter((m) => SOURCES[m.key])
   .map((m) => {
     const src = SOURCES[m.key];
@@ -134,6 +154,7 @@ function fromStore(col, raw, healthRow, channelRead) {
  *                        linkProblems: [{ sku, retailer, url, verdict, sku_check }] — the broken ones and the ones that open another product }
  * @returns {{ rows: object[], archived: number }} one row per product that is not archived:
  *   { sku, model_name, brand, category, upc, obsolete, cells: { [marketplace key]: { status, note, id, idText, url, by } }, listed, expected }
+ *   (`by`: what says it is listed — 'store', 'id', 'link' or 'price')
  */
 export function buildCoverage({ products = [], byMarketplace = {}, evidence = {} } = {}) {
   const { aliases = [], amazon = [], links = [], linkProblems = [] } = evidence;
@@ -209,9 +230,12 @@ export function buildCoverage({ products = [], byMarketplace = {}, evidence = {}
         note = store.note ?? null;
         by = isListed ? 'store' : null;
       } else {
-        isListed = Boolean(id) || working.length > 0;
-        by = id ? 'id' : working.length ? 'link' : null;
-        if (isListed) note = brokenNote ?? (!id && working.every((x) => x.wrong) ? 'Its link opens another product' : null);
+        // A price the PIM keeps for that marketplace (Costco): it sells there.
+        const priced = (col.prices ?? []).some((field) => Number(raw[field]) > 0);
+        isListed = Boolean(id) || working.length > 0 || priced;
+        by = id ? 'id' : working.length ? 'link' : priced ? 'price' : null;
+        // (Only where a link is the sign: a product known by its price has none to judge.)
+        if (isListed) note = brokenNote ?? (!id && working.length > 0 && working.every((x) => x.wrong) ? 'Its link opens another product' : null);
         else if (broken.length) note = col.retailers.length > 1 ? 'Its links are broken' : 'Its link is broken';
       }
 
@@ -285,6 +309,6 @@ export const statusCount = (row, status) => COVERAGE_COLUMNS.reduce((n, c) => n 
 export function cellText(cell) {
   if (!cell) return '';
   const how = cell.status !== 'listed' ? null
-    : cell.idText ?? (cell.by === 'link' ? 'the PIM has its page link' : null);
+    : cell.idText ?? (cell.by === 'link' ? 'the PIM has its page link' : cell.by === 'price' ? 'the PIM has its price there' : null);
   return [STATUS_LABEL[cell.status] ?? cell.status, how, cell.note].filter(Boolean).join(' · ');
 }
