@@ -1,6 +1,7 @@
 import { supabase } from '@/lib/supabase';
 import { logActivity } from '@/features/activity/api/activityLog';
 import { sendToOdoo } from '@/features/odoo/api/odooPush';
+import { storeDocumentsChanged } from './storeDocuments';
 
 function inferMimeType(filename) {
   const ext = filename.toLowerCase().split('.').pop();
@@ -667,6 +668,8 @@ export async function uploadDocumentFile(sku, documentType, file, language = nul
     summary: `Uploaded ${documentType} document to ${sku}${famSkus.length > 1 ? ` (shared with ${famSkus.length - 1} family variant(s))` : ''}`,
     metadata: { documentType, language, sharedWith: famSkus.filter((s) => s !== sku) },
   });
+  // The store pages link a document by its file: they take the new one.
+  storeDocumentsChanged(famSkus);
   return data.find((r) => r.sku === sku) ?? data[0];
 }
 
@@ -716,6 +719,7 @@ export async function addDocumentByUrl(sku, documentType, url, fileName = null, 
     summary: `Added ${documentType} document to ${sku} (by URL)${famSkus.length > 1 ? ` — shared with ${famSkus.length - 1} family variant(s)` : ''}`,
     metadata: { documentType, language, sharedWith: famSkus.filter((s) => s !== sku) },
   });
+  storeDocumentsChanged(famSkus);
   return data.find((r) => r.sku === sku) ?? data[0];
 }
 
@@ -801,8 +805,11 @@ export async function setPrimaryMedia(sku, mediaId) {
  */
 export async function removeMedia(media) {
   let removedCount = 1;
+  // The products whose store pages listed this document.
+  let documentSkus = media.media_type === 'document' && media.sku ? [media.sku] : [];
   if (isFamilyShared(media.media_type) && media.sku && media.storage_path) {
     const famSkus = await getFamilySkus(media.sku);
+    if (documentSkus.length) documentSkus = famSkus;
     const { data: removed, error } = await supabase
       .from('product_media')
       .delete()
@@ -825,6 +832,7 @@ export async function removeMedia(media) {
   }
 
   await deleteStorageObjectsIfUnreferenced([media.storage_path]);
+  storeDocumentsChanged(documentSkus);
 
   logActivity({
     action: 'media',
@@ -876,6 +884,8 @@ export async function removeMediaBatch(items) {
 
   const shared = items.filter((m) => isFamilyShared(m.media_type) && m.sku && m.storage_path);
   const ids = items.map((m) => m.id);
+  // The products whose store pages listed the documents among them.
+  const documentSkus = new Set(items.filter((m) => m.media_type === 'document' && m.sku).map((m) => m.sku));
   const { error } = await supabase
     .from('product_media')
     .delete()
@@ -891,9 +901,11 @@ export async function removeMediaBatch(items) {
       .in('storage_path', shared.map((m) => m.storage_path))
       .in('sku', famSkus);
     if (famErr) throw famErr;
+    if (shared.some((m) => m.media_type === 'document')) for (const s of famSkus) documentSkus.add(s);
   }
 
   await deleteStorageObjectsIfUnreferenced(items.map((m) => m.storage_path));
+  storeDocumentsChanged([...documentSkus]);
 
   const deletedFiles = items.filter((m) => isSupabaseStored(m.storage_path)).length;
   logActivity({
