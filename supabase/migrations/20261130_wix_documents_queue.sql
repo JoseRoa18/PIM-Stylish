@@ -93,9 +93,13 @@ create trigger product_media_queue_wix_documents
 --    change; this job is for everything else — a change made outside the app,
 --    a closed tab, a page Wix put off, a refusal to try again. A run with
 --    nothing waiting is one small read.
+--    On the minutes :00, :05… and not :02, :07…, where it was for its first
+--    hours: that is the Where to Buy publish's minute, and both read a page's
+--    sections and send them back with their own section changed — two writes
+--    of one page in the same second would undo one of them.
 select cron.unschedule('wix-documents-sync') where exists (select 1 from cron.job where jobname = 'wix-documents-sync');
 select cron.schedule(
-  'wix-documents-sync', '2-59/5 * * * *',
+  'wix-documents-sync', '*/5 * * * *',
   replace(replace(replace(command,
     'functions/v1/inventory-pull', 'functions/v1/wix-documents-sync'),
     $$body := '{}'::jsonb$$, $$body := '{"cron":true}'::jsonb$$),
