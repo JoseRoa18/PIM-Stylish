@@ -79,7 +79,7 @@ export const HOLE_COUNT_OPTIONS = ['0', '1', '2', '3', '4'];
 export const PIECE_COUNT_OPTIONS = Array.from({ length: 15 }, (_, i) => String(i + 1));
 export const DRAIN_HOLE_COUNT_OPTIONS = ['1', '2', '3', '4'];
 export const SPOUT_ROTATION_OPTIONS = ['90', '180', '360'];
-export const SINK_RADIUS_OPTIONS = ['10', '15', '16', '20', '30'];
+export const SINK_RADIUS_OPTIONS = ['10', '15', '16', '20', '30', '79'];
 
 // Product types whose SKUs other products point at (Strainer Model,
 // Compatible Deck Plate #, Compatible Drain Assembly #).
