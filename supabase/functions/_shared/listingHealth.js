@@ -1,4 +1,5 @@
 import { priceOff } from './priceTolerance.js';
+import { linkedStores, readStores, downStores, wrongStores, pricedStores, stockStores } from './listingHealthPages.js';
 
 /**
  * Listing Health — multi-marketplace readiness scoring.
@@ -7,7 +8,9 @@ import { priceOff } from './priceTolerance.js';
  *   - the browser app (src/features/dashboard/lib/listingHealth.js re-exports
  *     this file — do NOT fork the scoring logic there)
  *   - the `health-refresh` edge function (scheduled twice a day)
- * Keep this file pure JS with no imports so both environments can load it.
+ * Keep this file pure JS — its only imports are other pure shared modules
+ * (priceTolerance.js, listingHealthPages.js → pageStores.js), which a deploy
+ * of a function that scores uploads with it.
  *
  * Each marketplace has:
  *   - its own list of checks with weights & severities
@@ -194,6 +197,48 @@ const FIELDS = {
     check: (p) => !p._wmItem || !p._wmItem.lifecycle || p._wmItem.lifecycle === 'ACTIVE',
   },
   visible_online: { label: 'Visible Online', check: (p) => p.visible_online === true },
+  // A marketplace the PIM is not connected to (Amazon, Home Depot, Rona,
+  // Lowe's, Menards, BB&B / Overstock — user, 2026-11-30): what the PIM knows
+  // of the product there, built by listingHealthPages.js's buildPageMaps.
+  //   _page === undefined → not loaded (unknown ≠ fail)
+  //   _page === null      → nothing known of the product there: not listed
+  //   { listed, stores }  → its id / page link, and what each page showed
+  // A check about the page applies only where a page was read, so a product
+  // listed by its id alone fails "Page Link in the PIM" and nothing else.
+  pg_listed: {
+    label: 'Listed on the Marketplace',
+    check: (p) => p._page === undefined || p._page?.listed === true,
+  },
+  pg_link: {
+    label: 'Page Link in the PIM',
+    applies: (p) => p._page != null,
+    check: (p) => linkedStores(p._page).length > 0,
+  },
+  pg_page_opens: {
+    label: 'Page Opens',
+    applies: (p) => readStores(p._page).length > 0,
+    check: (p) => downStores(p._page).length === 0,
+  },
+  pg_right_product: {
+    label: 'Page Shows This Product',
+    applies: (p) => readStores(p._page).some((s) => !s.broken || s.wrong),
+    check: (p) => wrongStores(p._page).length === 0,
+  },
+  // Price Alignment's own verdict of the page (the Pricing page's report).
+  pg_price_aligned: {
+    label: 'Price at Expected',
+    applies: (p) => pricedStores(p._page).length > 0,
+    check: (p) => !pricedStores(p._page).some((s) => s.priceStatus === 'problem'),
+  },
+  // Sold out there while we have units; with none in our warehouse it is not judged.
+  pg_in_stock: {
+    label: 'In Stock on the Store',
+    applies: (p) => stockStores(p._page).length > 0,
+    check: (p) => !stockStores(p._page).some((s) => s.inStock === false),
+  },
+  // The price the marketplace is expected at (Price Alignment's regular price).
+  map_cad: { label: 'MAP (CAD)', check: (p) => Number(p.map_cad) > 0 },
+  map_usd: { label: 'MAP (USD)', check: (p) => Number(p.map_usd) > 0 },
   // Wix-site checks — fed by each site's channel_health snapshot (compact
   // content fingerprint written by wix-pull-catalog). Same semantics as
   // _bbOffer: undefined → no snapshot yet (unknown ≠ fail); null → the site
@@ -506,48 +551,105 @@ export const MARKETPLACES = {
       { field: 'shipping_weight', category: 'Shipping', weight: 4, severity: 'minor' },
     ],
   },
-  bbb: {
-    key: 'bbb',
-    label: 'BB&B / Overstock',
-    subtitle: 'Template export readiness',
-    dataSource: 'pim',
-    connectionType: 'template',
-    requiresLink: false,
-    checks: [
-      { field: 'sku', category: 'Identity', weight: 8, severity: 'critical' },
-      { field: 'product_name', category: 'Identity', weight: 8, severity: 'critical' },
-      { field: 'brand', category: 'Identity', weight: 5, severity: 'critical' },
-      { field: 'upc', category: 'Identity', weight: 10, severity: 'critical' },
-      { field: 'manufacturer', category: 'Identity', weight: 5, severity: 'major' },
-      { field: 'description', category: 'Content', weight: 8, severity: 'critical' },
-      { field: 'bullet_points', category: 'Content', weight: 6, severity: 'major' },
-      { field: 'warranty', category: 'Content', weight: 4, severity: 'major' },
-      { field: 'price', category: 'Pricing', weight: 8, severity: 'critical' },
-      { field: 'dealer_cost', category: 'Pricing', weight: 4, severity: 'major' },
-      { field: 'country_of_origin', category: 'Compliance', weight: 6, severity: 'critical' },
-      { field: 'hs_code', category: 'Compliance', weight: 5, severity: 'major' },
-      { field: 'material', category: 'Specs', weight: 4, severity: 'major' },
-      { field: 'finish', category: 'Specs', weight: 4, severity: 'major' },
-      { field: 'installation_type', category: 'Specs', weight: 5, severity: 'major' },
-      { field: 'gauge', category: 'Specs', weight: 3, severity: 'minor' },
-      { field: 'number_of_bowls', category: 'Specs', weight: 3, severity: 'minor' },
-      { field: 'external_dimensions', category: 'Dimensions', weight: 8, severity: 'critical' },
-      { field: 'shipping_dimensions', category: 'Shipping', weight: 6, severity: 'major' },
-      { field: 'shipping_weight', category: 'Shipping', weight: 5, severity: 'critical' },
-      { field: 'primary_image', category: 'Images', weight: 8, severity: 'critical' },
-      { field: 'multiple_images', category: 'Images', weight: 4, severity: 'minor' },
-    ],
-  },
+  // The marketplaces the PIM is not connected to (user, 2026-11-30: "podemos
+  // agregar absolutamente todos los demás marketplaces" — the store + the
+  // PIM's data). Nothing of a listing's content can be read there, so a
+  // listing is scored on what its page showed (Listing, Store page) and on the
+  // PIM having what the marketplace asks for (PIM data) — pageMarketplace below.
+  amazon_ca: pageMarketplace('amazon_ca', 'Amazon Canada', 'map_cad'),
+  amazon_us: pageMarketplace('amazon_us', 'Amazon USA', 'map_usd'),
+  homedepot_ca: pageMarketplace('homedepot_ca', 'Home Depot Canada', 'map_cad'),
+  homedepot_us: pageMarketplace('homedepot_us', 'Home Depot USA', 'map_usd'),
+  rona: pageMarketplace('rona', 'Rona', 'map_cad'),
+  lowes_us: pageMarketplace('lowes_us', "Lowe's", 'map_usd'),
+  menards: pageMarketplace('menards', 'Menards', 'map_usd'),
+  // Until 2026-11-30 a template-readiness definition that was never scored.
+  bbb: pageMarketplace('bbb', 'BB&B / Overstock', 'map_usd'),
 };
+
+// A marketplace read from its store pages. `category` says where each check
+// looks, so nobody reads a PIM gap as something missing on the store (the
+// team's note of 2026-11-26): Listing = the id or page link the PIM holds,
+// Store page = what the page showed, PIM data = the PIM's own fields.
+function pageMarketplace(key, label, mapField) {
+  return {
+    key,
+    label,
+    subtitle: 'Read from the store pages',
+    dataSource: 'page',
+    connectionType: 'page',
+    requiresLink: true,
+    linkField: 'pg_listed',
+    checks: [
+      { field: 'pg_listed', category: 'Listing', weight: 15, severity: 'critical' },
+      { field: 'pg_link', category: 'Listing', weight: 5, severity: 'major', needsLink: true },
+      { field: 'pg_page_opens', category: 'Store page', weight: 10, severity: 'critical', needsLink: true },
+      { field: 'pg_right_product', category: 'Store page', weight: 8, severity: 'critical', needsLink: true },
+      { field: 'pg_price_aligned', category: 'Store page', weight: 10, severity: 'major', needsLink: true },
+      { field: 'pg_in_stock', category: 'Store page', weight: 8, severity: 'major', needsLink: true },
+      { field: 'marketing_title', category: 'PIM data', weight: 8, severity: 'critical' },
+      { field: 'upc', category: 'PIM data', weight: 6, severity: 'major' },
+      { field: 'description', category: 'PIM data', weight: 10, severity: 'critical' },
+      { field: 'bullet_points', category: 'PIM data', weight: 6, severity: 'major' },
+      { field: 'primary_image', category: 'PIM data', weight: 10, severity: 'critical' },
+      { field: 'multiple_images', category: 'PIM data', weight: 4, severity: 'minor' },
+      { field: mapField, category: 'PIM data', weight: 8, severity: 'critical' },
+      { field: 'external_dimensions', category: 'PIM data', weight: 6, severity: 'major' },
+      { field: 'shipping_weight', category: 'PIM data', weight: 4, severity: 'minor' },
+    ],
+  };
+}
 
 export const MARKETPLACE_KEYS = Object.keys(MARKETPLACES);
 
-// Listing Health only scores marketplaces with a live API connection.
-// Template-only marketplaces (BB&B, etc.) can't be reliably scored since
-// we have no way to read their actual state — they're excluded.
+// The marketplaces with a live connection (an API the PIM reads).
 export const API_MARKETPLACE_KEYS = MARKETPLACE_KEYS.filter(
   (k) => MARKETPLACES[k].connectionType === 'api',
 );
+// Every marketplace Listing Health scores: those, and the ones read from
+// their store pages.
+export const SCORED_MARKETPLACE_KEYS = MARKETPLACE_KEYS.filter(
+  (k) => MARKETPLACES[k].connectionType === 'api' || MARKETPLACES[k].connectionType === 'page',
+);
+
+// Where each one sits on the screens (user, 2026-11-30: "todo lo de Wix
+// separado", then the marketplaces in this order): our own Wix stores apart
+// from the marketplaces, each under its country. `name` is the short name
+// shown beside the country's.
+export const HEALTH_GROUPS = [
+  {
+    key: 'wix',
+    label: 'Wix stores',
+    items: [
+      { key: 'wix', name: 'Sinks Direct', market: 'ca' },
+      { key: 'wix_stylish_ca', name: 'Stylish', market: 'ca' },
+      { key: 'wix_azuni_ca', name: 'Azuni', market: 'ca' },
+      { key: 'wix_sinksdirect_us', name: 'Sinks Direct', market: 'us' },
+      { key: 'wix_stylish_us', name: 'Stylish', market: 'us' },
+    ],
+  },
+  {
+    key: 'marketplaces',
+    label: 'Marketplaces',
+    items: [
+      { key: 'bestbuy', name: 'Best Buy', market: 'ca' },
+      { key: 'walmart_ca', name: 'Walmart', market: 'ca' },
+      { key: 'amazon_ca', name: 'Amazon', market: 'ca' },
+      { key: 'homedepot_ca', name: 'Home Depot', market: 'ca' },
+      { key: 'rona', name: 'Rona', market: 'ca' },
+      { key: 'wayfair', name: 'Wayfair', market: 'ca' },
+      { key: 'walmart_us', name: 'Walmart', market: 'us' },
+      { key: 'amazon_us', name: 'Amazon', market: 'us' },
+      { key: 'homedepot_us', name: 'Home Depot', market: 'us' },
+      { key: 'lowes_us', name: "Lowe's", market: 'us' },
+      { key: 'menards', name: 'Menards', market: 'us' },
+      { key: 'bbb', name: 'BB&B / Overstock', market: 'us' },
+      { key: 'wayfair_usa', name: 'Wayfair', market: 'us' },
+    ],
+  },
+];
+/** Every scored marketplace in the screens' order: the Wix stores, then the marketplaces. */
+export const HEALTH_ORDER = HEALTH_GROUPS.flatMap((g) => g.items.map((i) => i.key));
 
 // ===================== Scoring API =====================
 
@@ -701,8 +803,12 @@ export function extractWixData(wixRaw) {
  * @param snapshots per-SKU Maps from the latest channel_health snapshots:
  *                  { wayfairMap, bestbuyMap, walmartMaps: { walmart_us, walmart_ca } }
  *                  A null map = no snapshot yet (checks treat unknown as pass).
+ *                  `pageMaps` = buildPageMaps()'s maps for the marketplaces
+ *                  read from their store pages. One without its map is NOT
+ *                  scored at all — no row, no average: a score made of the
+ *                  PIM's fields alone would read as a look at the store.
  */
-export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap = null, bestbuyMap = null, walmartMaps = { walmart_us: null, walmart_ca: null }, wixSiteMaps = {} } = {}) {
+export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap = null, bestbuyMap = null, walmartMaps = { walmart_us: null, walmart_ca: null }, wixSiteMaps = {}, pageMaps = null } = {}) {
   // Enrich each product once with parsed Wix data + base fields
   const enriched = list.map((p) => {
     const wixData = extractWixData(p.wix_raw);
@@ -720,10 +826,13 @@ export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap 
     };
   });
 
-  // Per-marketplace scoring — only API-connected marketplaces
+  // Per-marketplace scoring — the connected marketplaces, and the ones read
+  // from their store pages that came with their map.
   const perMarketplaceData = {};
-  for (const mkt of API_MARKETPLACE_KEYS) {
+  for (const mkt of SCORED_MARKETPLACE_KEYS) {
     const def = MARKETPLACES[mkt];
+    const pageMap = def.dataSource === 'page' ? pageMaps?.[mkt] ?? null : null;
+    if (def.dataSource === 'page' && !pageMap) continue;
     // Brand scope: a store that never carries a brand doesn't score it at
     // all — those products are neither linked nor missing there (Azuni is
     // not sold on the Stylish brand sites, rule 2026-09-09).
@@ -767,6 +876,9 @@ export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap 
           _wixSite: siteMap ? (siteMap.get(e.sku) ?? null) : undefined,
         };
         media = e.pimMedia;
+      } else if (def.dataSource === 'page') {
+        product = { ...e.raw, _page: pageMap.get(e.sku) ?? null };
+        media = e.pimMedia;
       } else {
         product = e.raw;
         media = e.pimMedia;
@@ -793,7 +905,9 @@ export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap 
                   ? (walmartMaps[def.dataSource]?.get(e.sku) ? 'offer' : 'not_linked')
                   : def.dataSource === 'wix_site'
                     ? (wixSiteMaps[mkt]?.get(e.sku) ? 'site' : 'not_linked')
-                    : 'pim',
+                    : def.dataSource === 'page'
+                      ? (pageMap.get(e.sku)?.listed ? 'page' : 'not_linked')
+                      : 'pim',
         // The live site listing row (price/state/content fingerprint), for
         // the breakdown drawer.
         wix_site:
@@ -813,6 +927,9 @@ export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap 
           def.dataSource in walmartMaps && walmartMaps[def.dataSource]
             ? walmartMaps[def.dataSource].get(e.sku) ?? null
             : undefined,
+        // What the PIM knows of the product on a marketplace read from its
+        // pages: its id there, its page links and what each page showed.
+        page: def.dataSource === 'page' ? pageMap.get(e.sku) ?? null : undefined,
         result,
       };
     });
@@ -825,7 +942,9 @@ export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap 
           ? enriched.filter((e) => e.raw.wayfair_usa_item_group_id).length
         : def.dataSource === 'wix_site'
           ? scores.filter((s) => s.source === 'site').length
-          : scores.filter((s) => s.wix_product_id).length;
+          : def.dataSource === 'page'
+            ? scores.filter((s) => s.source === 'page').length
+            : scores.filter((s) => s.wix_product_id).length;
     perMarketplaceData[mkt] = { products: scores, stats, cachedCount, linkedCount };
   }
 

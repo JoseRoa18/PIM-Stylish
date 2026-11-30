@@ -25,7 +25,7 @@ export function sharedLoad(key, loader) {
 }
 
 // The report code itself is shared with the server (_shared/priceAlignmentReport.js).
-export const { loadExpectedPrices, loadPriceChangeDays, latestReport, dropPageReadings } = createPriceAlignment({ db: supabase, sharedLoad });
+export const { loadExpectedPrices, loadPriceChangeDays, latestReport, dropPageReadings, pageReadings } = createPriceAlignment({ db: supabase, sharedLoad });
 
 /**
  * The same expected prices for a marketplace that has no alignment target

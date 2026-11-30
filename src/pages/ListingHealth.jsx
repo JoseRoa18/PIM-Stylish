@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   Search,
@@ -12,12 +12,15 @@ import ListingHealthOverview from '@/features/dashboard/components/ListingHealth
 import ListingHealthActions from '@/features/dashboard/components/ListingHealthActions';
 import PimCompletenessPanel from '@/features/dashboard/components/PimCompletenessPanel';
 import WhereToBuyPanel from '@/features/dashboard/components/WhereToBuyPanel';
+import CoveragePanel from '@/features/dashboard/components/CoveragePanel';
 import { WTB_SITES } from '@/features/dashboard/lib/whereToBuy';
 import {
   categorizeScore,
   MARKETPLACES,
-  API_MARKETPLACE_KEYS,
+  SCORED_MARKETPLACE_KEYS,
+  HEALTH_GROUPS,
 } from '@/features/dashboard/lib/listingHealth';
+import { pageFound, linkedStores, readStores } from '../../supabase/functions/_shared/listingHealthPages.js';
 import { readWixProduct, refreshWixCatalog } from '@/features/syndication/api/wixSync';
 import { refreshBestBuyOffers } from '@/features/syndication/api/bestbuySync';
 import { refreshWalmartItems } from '@/features/syndication/api/walmartSync';
@@ -28,6 +31,8 @@ import { startTask } from '@/lib/taskProgress';
 // The PIM tab scores the catalog's OWN data completeness, live — it leads
 // the strip because every channel score starts from it.
 const PIM_TAB = 'pim';
+// Every marketplace at once: which products are listed where (user, 2026-11-30).
+const COVERAGE_TAB = 'coverage';
 // Stylish brand sites only: the WHERE TO BUY link audit (own table, no score).
 const WTB_TAB = 'where_to_buy';
 // Each brand's links sit under its own store (user, 2026-11-09: Azuni's "no
@@ -36,6 +41,21 @@ const WTB_AZUNI_TAB = 'where_to_buy_azuni';
 const STYLISH_WTB_SITES = WTB_SITES.filter((s) => s.key !== 'azuni_ca');
 const AZUNI_WTB_SITES = WTB_SITES.filter((s) => s.key === 'azuni_ca');
 
+// The channel selector (user, 2026-11-30: "todo lo de Wix separado", then the
+// marketplaces): our own Wix stores and the marketplaces are two groups, and
+// a group shows its channels under their country — every score in view, one
+// press away. The Where to Buy audits sit with the Wix stores they read.
+const MARKET_LABEL = { ca: 'Canada', us: 'USA' };
+const NAV_GROUPS = HEALTH_GROUPS.map((g) => ({
+  key: g.key,
+  label: g.label,
+  rows: [
+    ...['ca', 'us'].map((m) => ({ label: MARKET_LABEL[m], items: g.items.filter((i) => i.market === m) })),
+    ...(g.key === 'wix' ? [{ label: 'Where to Buy', items: [{ key: WTB_TAB, name: 'Stylish' }, { key: WTB_AZUNI_TAB, name: 'Azuni' }] }] : []),
+  ].filter((row) => row.items.length > 0),
+}));
+const groupOf = (key) => NAV_GROUPS.find((g) => g.rows.some((row) => row.items.some((i) => i.key === key))) ?? null;
+
 const SOURCE_STYLES = {
   wix_cache: { label: 'Wix cache', class: 'bg-tertiary/25 text-on-tertiary-container border border-tertiary/40' },
   pim_fallback: { label: 'PIM (no cache)', class: 'bg-warning-container text-on-warning-container' },
@@ -43,6 +63,11 @@ const SOURCE_STYLES = {
   pim: { label: 'PIM', class: 'bg-surface-container text-on-surface-variant' },
   offer: { label: 'Live offer', class: 'bg-success-container text-on-success-container' },
   site: { label: 'Live site', class: 'bg-success-container text-on-success-container' },
+  // A marketplace read from its store pages: the page was read, or the PIM
+  // only holds the product's id there.
+  page: { label: 'Store page', class: 'bg-success-container text-on-success-container' },
+  page_id: { label: 'Id only', class: 'bg-surface-container text-on-surface-variant' },
+  not_listed: { label: 'Not listed', class: 'bg-surface-container text-on-surface-variant' },
 };
 
 const SEVERITY_META = {
@@ -53,11 +78,19 @@ const SEVERITY_META = {
 
 // Per-product breakdown of failed checks, grouped by severity — the exact
 // "why is this score what it is" behind each row.
-function IssueBreakdown({ result, sku, notLinked = false, marketplaceLabel = 'this marketplace', wayfairAudit, bbOffer, wmItem }) {
+function IssueBreakdown({ result, sku, notLinked = false, marketplaceLabel = 'this marketplace', wayfairAudit, bbOffer, wmItem, page }) {
   if (result.issues.length === 0) {
     return (
       <p className="text-body-sm text-on-surface animate-banner-in">
         All {result.passed.length} checks pass. Nothing to fix.
+        {linkedStores(page).map((store) => (
+          <span key={store.retailer} className="text-on-surface-variant">
+            {' · '}
+            <a href={store.url} target="_blank" rel="noreferrer" className="text-primary font-semibold hover:underline">
+              Open the {store.label} page
+            </a>
+          </span>
+        ))}
       </p>
     );
   }
@@ -69,8 +102,9 @@ function IssueBreakdown({ result, sku, notLinked = false, marketplaceLabel = 'th
     <div className="animate-banner-in">
       {notLinked && (
         <p className="mb-3 px-3 py-2 rounded-lg bg-surface-container-high text-body-sm text-on-surface">
-          Not connected to a {marketplaceLabel} listing yet — the checks below measure
-          how ready this product is to launch there.
+          {page !== undefined
+            ? <>The PIM has no id and no working page link for this product on {marketplaceLabel} — the checks below measure how ready it is to launch there.</>
+            : <>Not connected to a {marketplaceLabel} listing yet — the checks below measure how ready this product is to launch there.</>}
         </p>
       )}
       <div className="flex flex-wrap gap-x-8 gap-y-3">
@@ -108,6 +142,9 @@ function IssueBreakdown({ result, sku, notLinked = false, marketplaceLabel = 'th
                         Quantity at Best Buy: <span className="text-on-surface">{bbOffer.quantity ?? 0}</span>
                       </p>
                     )}
+                    {i.key.startsWith('pg_') && pageFound(i.key, page) && (
+                      <p className="ml-3.5 mt-0.5 text-body-sm text-on-surface-variant max-w-md">{pageFound(i.key, page)}</p>
+                    )}
                     {(i.key === 'wm_published' || i.key === 'wm_lifecycle_active') && wmItem && (
                       <p className="ml-3.5 mt-0.5 text-body-sm text-on-surface-variant">
                         Walmart status: <span className="text-on-surface">{wmItem.published || '—'}</span>
@@ -127,6 +164,14 @@ function IssueBreakdown({ result, sku, notLinked = false, marketplaceLabel = 'th
         <Link to={`/catalog/${sku}?tab=marketplaces`} className="text-primary font-semibold hover:underline">
           Open product to fix →
         </Link>
+        {linkedStores(page).map((store) => (
+          <span key={store.retailer}>
+            {' · '}
+            <a href={store.url} target="_blank" rel="noreferrer" className="text-primary font-semibold hover:underline">
+              Open the {store.label} page
+            </a>
+          </span>
+        ))}
       </p>
     </div>
   );
@@ -148,47 +193,25 @@ const FILTER_OPTIONS = [
 ];
 
 export default function ListingHealth() {
-  const { byMarketplace, loading, error } = useListingHealth();
-  // ?tab=<marketplace key> deep-links straight into a channel's tab
-  // (used by the Syndication channel workspaces).
-  const initialTab = new URLSearchParams(window.location.search).get('tab');
-  const [marketplace, setMarketplace] = useState(
-    initialTab === PIM_TAB || initialTab === WTB_TAB || initialTab === WTB_AZUNI_TAB || API_MARKETPLACE_KEYS.includes(initialTab) ? initialTab : PIM_TAB,
-  );
+  const { products: catalog, byMarketplace, loading, error } = useListingHealth();
+  // ?tab=<marketplace key> deep-links straight into a channel's tab (used by
+  // the Syndication channel workspaces), and the tab shown stays in the
+  // address, so a reload or a shared link opens the same view. Changing tab
+  // drops the other parameters: they are the Coverage view's own filters.
+  const [params] = useSearchParams();
+  const TAB_KEYS = [PIM_TAB, COVERAGE_TAB, WTB_TAB, WTB_AZUNI_TAB, ...SCORED_MARKETPLACE_KEYS];
+  const marketplace = TAB_KEYS.includes(params.get('tab')) ? params.get('tab') : PIM_TAB;
   const isPim = marketplace === PIM_TAB;
+  const isCoverage = marketplace === COVERAGE_TAB;
   const isWtb = marketplace === WTB_TAB || marketplace === WTB_AZUNI_TAB;
-  const isChannel = !isPim && !isWtb;
-  const TAB_KEYS = [PIM_TAB, WTB_TAB, WTB_AZUNI_TAB, ...API_MARKETPLACE_KEYS];
-  // Store family → its markets, in display order. Channels the map doesn't
-  // know form a family of their own so a new connector still shows up.
-  const CHANNEL_GROUPS = useMemo(() => {
-    const family = {
-      wix: ['Sinks Direct', 'Canada'], wix_sinksdirect_us: ['Sinks Direct', 'USA'],
-      wix_stylish_ca: ['Stylish', 'Canada'], wix_stylish_us: ['Stylish', 'USA'],
-      wix_azuni_ca: ['Azuni', 'Canada'],
-      wayfair: ['Wayfair', 'Canada'], wayfair_usa: ['Wayfair', 'USA'],
-      bestbuy: ['Best Buy', 'Canada'],
-      walmart_ca: ['Walmart', 'Canada'], walmart_us: ['Walmart', 'USA'],
-    };
-    const order = ['Sinks Direct', 'Stylish', 'Azuni', 'Wayfair', 'Best Buy', 'Walmart'];
-    const groups = new Map();
-    for (const key of API_MARKETPLACE_KEYS) {
-      const [name, market] = family[key] ?? [MARKETPLACES[key]?.label ?? key, null];
-      if (!groups.has(name)) groups.set(name, { name, items: [] });
-      groups.get(name).items.push({ key, market: market ?? MARKETPLACES[key]?.label ?? key });
-    }
-    const rank = (n) => (order.includes(n) ? order.indexOf(n) : order.length);
-    const marketRank = (m) => (m === 'Canada' ? 0 : m === 'USA' ? 1 : 2);
-    const sorted = [...groups.values()]
-      .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name))
-      .map((g) => ({ ...g, items: [...g.items].sort((a, b) => marketRank(a.market) - marketRank(b.market)) }));
-    // The Where to Buy audit sits with the Stylish sites it reads.
-    const stylish = sorted.find((g) => g.name === 'Stylish');
-    if (stylish) stylish.items.push({ key: WTB_TAB, market: 'Where to Buy' });
-    else sorted.push({ name: 'Stylish', items: [{ key: WTB_TAB, market: 'Where to Buy' }] });
-    sorted.find((g) => g.name === 'Azuni')?.items.push({ key: WTB_AZUNI_TAB, market: 'Where to Buy' });
-    return sorted;
-  }, []);
+  const isChannel = !isPim && !isWtb && !isCoverage;
+  // The group on screen, and the channel last shown in each group: its tab
+  // opens there again (noted when the person leaves the group).
+  const activeGroup = isChannel || isWtb ? groupOf(marketplace) : null;
+  const [lastIn, setLastIn] = useState({});
+  const noteWhereWeAre = () => {
+    if (activeGroup) setLastIn((prev) => ({ ...prev, [activeGroup.key]: marketplace }));
+  };
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState('score_asc');
   const [filter, setFilter] = useState('all');
@@ -307,81 +330,78 @@ export default function ListingHealth() {
         </p>
       </header>
 
-      {/* Channel selector: one tab per store family, then the market inside
-          it. Twelve flat tabs no longer fit a row; six families do. */}
-      {TAB_KEYS.length > 1 && (() => {
-        const scoreOf = (key) => (key === PIM_TAB ? null : byMarketplace[key]?.stats?.avgScore ?? null);
-        const badge = (key) => {
-          const avg = scoreOf(key);
-          return avg == null ? null : (
-            <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-label-md font-semibold ${SCORE_BADGE_STYLES[categorizeScore(avg)]}`}>{avg}</span>
-          );
-        };
-        const activeGroup = CHANNEL_GROUPS.find((g) => g.items.some((i) => i.key === marketplace)) ?? null;
-        return (
-          <div className="mb-6 space-y-3">
-            <div className="border-b border-outline-variant">
-              <nav className="flex flex-wrap gap-x-1" role="tablist" aria-label="Channels">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isPim}
-                  onClick={() => setMarketplace(PIM_TAB)}
-                  className={`inline-flex items-center gap-2 px-4 py-3 text-body-md whitespace-nowrap border-b-2 -mb-px transition-colors ${
-                    isPim ? 'border-primary text-primary font-semibold' : 'border-transparent text-on-surface-variant hover:text-on-surface hover:border-outline-variant'
-                  }`}
-                >
-                  PIM
-                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-label-md font-semibold bg-tertiary/20 text-on-tertiary-container">live</span>
-                </button>
-                {CHANNEL_GROUPS.map((g) => {
-                  const isActive = activeGroup?.name === g.name;
-                  const shown = isActive ? marketplace : g.items[0].key;
-                  return (
-                    <button
-                      key={g.name}
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      onClick={() => setMarketplace(isActive ? marketplace : g.items[0].key)}
-                      className={`inline-flex items-center gap-2 px-4 py-3 text-body-md whitespace-nowrap border-b-2 -mb-px transition-colors ${
-                        isActive ? 'border-primary text-primary font-semibold' : 'border-transparent text-on-surface-variant hover:text-on-surface hover:border-outline-variant'
-                      }`}
-                    >
-                      {g.name}
-                      {g.items.length === 1 && badge(shown)}
-                    </button>
-                  );
-                })}
-              </nav>
-            </div>
-            {activeGroup && activeGroup.items.length > 1 && (
-              <div className="inline-flex rounded-full bg-surface-container p-1" role="tablist" aria-label={`${activeGroup.name} markets`}>
-                {activeGroup.items.map((i) => {
-                  const isActive = i.key === marketplace;
-                  return (
-                    <button
-                      key={i.key}
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      onClick={() => setMarketplace(i.key)}
-                      className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-label-lg transition-colors ${
-                        isActive ? 'bg-surface text-on-surface shadow-sm font-semibold' : 'text-on-surface-variant hover:text-on-surface'
-                      }`}
-                    >
-                      {i.market}
-                      {badge(i.key)}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+      {/* The selector: PIM, Coverage, then the two groups of channels — our Wix
+          stores and the marketplaces. A group shows its channels under their
+          country, each with its score. Links, so a view opens in another tab
+          from the browser's own menu; the tab shown stays in the address. */}
+      <nav aria-label="Listing Health views" className="mb-6 space-y-3">
+        <div className="border-b border-outline-variant">
+          <div className="flex max-w-full overflow-x-auto scrollbar-hide gap-x-1">
+            {[
+              { key: PIM_TAB, label: 'PIM', to: PIM_TAB, active: isPim, live: true },
+              { key: COVERAGE_TAB, label: 'Coverage', to: COVERAGE_TAB, active: isCoverage },
+              ...NAV_GROUPS.map((g) => ({ key: g.key, label: g.label, to: lastIn[g.key] ?? g.rows[0].items[0].key, active: activeGroup?.key === g.key, group: true })),
+            ].map((t) => (
+              <Link
+                key={t.key}
+                to={{ search: `?tab=${t.to}` }}
+                replace
+                onClick={noteWhereWeAre}
+                aria-current={t.active ? (t.group ? 'true' : 'page') : undefined}
+                className={`inline-flex flex-none items-center gap-2 px-4 py-3 text-body-md whitespace-nowrap border-b-2 -mb-px transition-colors ${
+                  t.active ? 'border-primary text-primary font-semibold' : 'border-transparent text-on-surface-variant hover:text-on-surface hover:border-outline-variant'
+                }`}
+              >
+                {t.label}
+                {t.live && <span className="inline-flex items-center px-1.5 py-0.5 rounded text-label-md font-semibold bg-tertiary/20 text-on-tertiary-container">live</span>}
+              </Link>
+            ))}
           </div>
-        );
-      })()}
+        </div>
+        {activeGroup && (
+          <div className="space-y-2">
+            {activeGroup.rows.map((row) => (
+              <div key={row.label} className="flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-3">
+                <span aria-hidden="true" className="flex-none sm:w-24 text-label-md text-on-surface-variant">{row.label}</span>
+                {/* `relative`: the links hold screen-reader text, and the row scrolls sideways on a phone. */}
+                <div className="relative max-w-full overflow-x-auto scrollbar-hide">
+                  <div className="inline-flex rounded-full bg-surface-container-high p-1">
+                    {row.items.map((i) => {
+                      const isActive = i.key === marketplace;
+                      const avg = byMarketplace[i.key]?.stats?.avgScore ?? null;
+                      return (
+                        <Link
+                          key={i.key}
+                          to={{ search: `?tab=${i.key}` }}
+                          replace
+                          aria-current={isActive ? 'page' : undefined}
+                          className={`inline-flex flex-none items-center gap-2 px-3.5 py-1.5 rounded-full text-label-lg whitespace-nowrap transition-colors forced-colors:border forced-colors:border-transparent ${
+                            isActive ? 'bg-surface text-on-surface shadow-sm font-semibold forced-colors:border-[Highlight]' : 'text-on-surface-variant hover:text-on-surface'
+                          }`}
+                        >
+                          <span>
+                            {i.name}
+                            <span className="sr-only"> · {row.label}</span>
+                          </span>
+                          {avg != null && (
+                            <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-label-md font-semibold ${SCORE_BADGE_STYLES[categorizeScore(avg)]}`}>
+                              <span className="sr-only">score </span>
+                              {avg}
+                            </span>
+                          )}
+                        </Link>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </nav>
 
       {isPim && <PimCompletenessPanel />}
+      {isCoverage && <CoveragePanel products={catalog} byMarketplace={byMarketplace} loading={loading} error={error} />}
       {isWtb && <WhereToBuyPanel key={marketplace} sites={marketplace === WTB_AZUNI_TAB ? AZUNI_WTB_SITES : STYLISH_WTB_SITES} />}
 
       {isChannel && loading && (
@@ -406,6 +426,13 @@ export default function ListingHealth() {
         <div role="alert" className="rounded-xl bg-error-container text-on-error-container px-4 py-3 text-body-sm flex items-center gap-2">
           <AlertCircle className="w-4 h-4 flex-shrink-0" />
           {error.message}
+        </div>
+      )}
+
+      {isChannel && !loading && !error && !mktData && (
+        <div role="status" className="rounded-2xl border border-outline-variant bg-surface-container-lowest px-6 py-10 text-center">
+          <p className="text-body-md text-on-surface">{mktDef.label} could not be read right now.</p>
+          <p className="text-body-sm text-on-surface-variant mt-1">Reload the page to try again. Nothing was scored on a guess.</p>
         </div>
       )}
 
@@ -447,6 +474,9 @@ export default function ListingHealth() {
               )}
               {mktDef.dataSource === 'wix_site' && (
                 <> · scoring against the store's latest catalog snapshot (refreshed twice a day)</>
+              )}
+              {mktDef.dataSource === 'page' && (
+                <> · what each product's page on the store shows (Listing, Store page) and the PIM's own data for it (PIM data) — the listing's content cannot be read there</>
               )}
             </p>
             {/* Sinks Direct Canada has two reads, so they sit together and carry
@@ -563,7 +593,10 @@ export default function ListingHealth() {
                   {paged.map((p) => {
                     const cat = categorizeScore(p.result.score);
                     const critCount = p.result.issues.filter((i) => i.severity === 'critical').length;
-                    const source = SOURCE_STYLES[p.source] ?? SOURCE_STYLES.pim;
+                    const sourceKey = mktDef.dataSource !== 'page' ? p.source
+                      : p.source === 'not_linked' ? 'not_listed'
+                        : readStores(p.page).length > 0 ? 'page' : 'page_id';
+                    const source = SOURCE_STYLES[sourceKey] ?? SOURCE_STYLES.pim;
                     // Walmart pulls items (publish status), not Mirakl offers —
                     // same green badge, channel-correct noun.
                     const sourceLabel =
@@ -631,6 +664,7 @@ export default function ListingHealth() {
                                 wayfairAudit={p.wayfair_audit}
                                 bbOffer={p.bb_offer}
                                 wmItem={p.wm_item}
+                                page={p.page}
                               />
                             </td>
                           </tr>

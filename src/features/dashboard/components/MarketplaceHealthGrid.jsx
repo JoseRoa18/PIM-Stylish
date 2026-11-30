@@ -4,7 +4,7 @@ import { formatTimeAgo } from '@/lib/format';
 import { SCORE_BADGE_STYLES } from '@/lib/scoreBadgeStyles';
 import {
   MARKETPLACES,
-  API_MARKETPLACE_KEYS,
+  HEALTH_GROUPS,
   categorizeScore,
 } from '../lib/listingHealth';
 
@@ -20,9 +20,11 @@ const DISTRIBUTION_SEGMENTS = [
 ];
 
 /**
- * One compact card per API-connected marketplace, fed by the persisted
- * listing-health summaries — average score, score distribution, critical
- * count and snapshot age. Each card deep-links into its Listing Health tab.
+ * One compact card per marketplace Listing Health scores, fed by the
+ * persisted listing-health summaries — average score, score distribution,
+ * critical count and snapshot age. Our Wix stores and the marketplaces are
+ * two groups, as on the Listing Health page (user, 2026-11-30). Each card
+ * deep-links into its Listing Health view.
  */
 export default function MarketplaceHealthGrid({ summaries, refreshing = false }) {
   return (
@@ -37,14 +39,21 @@ export default function MarketplaceHealthGrid({ summaries, refreshing = false })
           </span>
         )}
       </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
-        {API_MARKETPLACE_KEYS.map((key) => (
-          <HealthCard
-            key={key}
-            mkt={MARKETPLACES[key]}
-            summary={summaries[key]}
-            refreshing={refreshing}
-          />
+      <div className="space-y-4">
+        {HEALTH_GROUPS.map((group) => (
+          <div key={group.key}>
+            <h3 className="text-label-md text-on-surface-variant mb-2">{group.label}</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
+              {group.items.map(({ key }) => (
+                <HealthCard
+                  key={key}
+                  mkt={MARKETPLACES[key]}
+                  summary={summaries[key]}
+                  refreshing={refreshing}
+                />
+              ))}
+            </div>
+          </div>
         ))}
       </div>
     </section>

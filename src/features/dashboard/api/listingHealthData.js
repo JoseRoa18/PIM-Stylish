@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { loadCatalogWithMedia } from './catalogWithMedia';
+import { loadPageMaps } from './listingHealthPages';
 import {
   buildListingHealthData,
   buildSummaryRows,
@@ -101,12 +102,17 @@ async function computeListingHealthNow(hub) {
     latestSnapshotMap('wix_stylish_ca'),
     latestSnapshotMap('wix_stylish_us'),
     latestSnapshotMap('wix_azuni_ca'),
+    // The marketplaces read from their store pages (Amazon, Home Depot, Rona,
+    // Lowe's, Menards, BB&B / Overstock): null when they could not be read,
+    // and they are then left out of the run instead of scored on a guess.
+    catalog.then((products) => loadPageMaps(products ?? [])),
   ];
   let read = 0;
   const [
     dbProducts,
     wayfairMap, wayfairUsaMap, bestbuyMap, walmartUs, walmartCa,
     wixSinksdirectUs, wixStylishCa, wixStylishUs, wixAzuniCa,
+    pageMaps,
   ] = await Promise.all(reads.map((p) => p.then((value) => {
     read += 1;
     hub.progress((read / reads.length) * 0.85, `Reading the catalog and channel snapshots (${read} of ${reads.length})`);
@@ -131,6 +137,7 @@ async function computeListingHealthNow(hub) {
       wix_stylish_us: wixStylishUs,
       wix_azuni_ca: wixAzuniCa,
     },
+    pageMaps,
   });
 }
 
@@ -150,7 +157,7 @@ export async function persistHealthSummaries(perMarketplaceData) {
       .select('target, run_at, total, in_sync, with_diffs, errors')
       .eq('channel', 'listing_health')
       .order('run_at', { ascending: false })
-      .limit(40);
+      .limit(120); // 18 targets; the daily runs write theirs twice a day
 
     const latestByTarget = new Map();
     for (const row of recent ?? []) {

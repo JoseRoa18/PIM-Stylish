@@ -4,7 +4,7 @@ import { ChevronDown, Download, ListChecks } from 'lucide-react';
 import { Columns, DeltaChip, Meter, Sparkline } from './charts';
 import ListingsDialog from './ListingsDialog';
 import { compact } from '../lib/weekly';
-import { BAD_UNDER, change, issuesByCheck, progressScopes, scopeInWeek, sumStandings, sumWeekly, weeklyStandings } from '../lib/progress';
+import { BAD_UNDER, change, issuesByCheck, progressScopes, scopeInWeek, sumScopes, weeklyStandings } from '../lib/progress';
 import { startTask } from '@/lib/taskProgress';
 
 // Progress to 100% (user, 2026-11-25): how the PIM and every marketplace
@@ -46,11 +46,7 @@ export default function ListingProgress({ index, week, names }) {
     return {
       pim: rows.find((r) => r.scope.kind === 'pim') ?? null,
       channels: list,
-      all: list.length ? {
-        now: sumStandings(list.map((r) => r.now)),
-        before: sumStandings(list.map((r) => r.before)),
-        series: sumWeekly(list.map((r) => r.series)),
-      } : null,
+      all: list.length ? sumScopes(list) : null,
     };
   }, [rows]);
 
@@ -153,7 +149,12 @@ export default function ListingProgress({ index, week, names }) {
                 <tr className="bg-surface-container-low/40">
                   <td className="px-6 py-3">
                     <span className="block pl-6 text-body-md text-on-surface font-medium whitespace-nowrap">All marketplaces</span>
-                    <span className="block pl-6 text-body-sm text-on-surface-variant tabular-nums whitespace-nowrap">{num(all.now.total)} listings on {channels.length}</span>
+                    <span className="block pl-6 text-body-sm text-on-surface-variant tabular-nums whitespace-nowrap">{num(all.now.total)} listings on {channels.length - (channels.filter((r) => !r.nowRow).length)}</span>
+                    {all.joined.length > 0 && (
+                      <span className="block pl-6 text-body-sm text-on-surface-variant max-w-xs">
+                        Scored since this week, so in the totals and not in the week's change: {all.joined.join(', ')}.
+                      </span>
+                    )}
                   </td>
                   <StandingCells now={all.now} before={all.before} />
                   <td className="px-6 py-3"><Sparkline points={issuePoints(all.series)} max={Math.max(1, ...all.series.map((p) => p.standing?.issues ?? 0))} /></td>

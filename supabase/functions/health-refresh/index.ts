@@ -7,7 +7,16 @@
 //   2. Re-scores the whole catalog with the shared listing-health pipeline
 //      (supabase/functions/_shared/listingHealth.js — the exact same rules
 //      the app uses) and persists the per-marketplace summaries the
-//      Dashboard reads (channel = 'listing_health').
+//      Dashboard reads (channel = 'listing_health'). Since 2026-11-30 that
+//      includes the marketplaces the PIM is not connected to (Amazon, Home
+//      Depot, Rona, Lowe's, Menards, BB&B / Overstock): nothing is pulled for
+//      them — their rows are built from the ids and page links the PIM keeps,
+//      the last reading of each store page and Price Alignment's own report
+//      (loadPageMaps below).
+//
+// Shared files a deploy uploads with it: listingHealth.js, listingHealthPages.js,
+// pageStores.js, priceAlignmentReport.js, homeDepotCaNlp.js, priceTolerance.js,
+// promoCalendar.ts, wixSites.ts, completeness.js and what that one imports.
 //
 // The Wayfair spec audit is NOT run here — it stays a manual ~1 min run from
 // the Wayfair workspace; the re-score simply uses its latest snapshot.
@@ -20,8 +29,13 @@
 // in the background and a 202 is returned immediately so short pg_net
 // timeouts can't kill the run.
 
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 // @ts-ignore — plain JS module shared with the browser app
 import { buildListingHealthData, buildSummaryRows, channelSnapshotRows } from "../_shared/listingHealth.js";
+// @ts-ignore — plain JS module shared with the browser app
+import { buildPageMaps, PAGE_ALIAS_NAMES, PAGE_HEALTH_RETAILERS } from "../_shared/listingHealthPages.js";
+// @ts-ignore — plain JS module shared with the browser app
+import { alignTargets, createPriceAlignment } from "../_shared/priceAlignmentReport.js";
 // @ts-ignore — plain JS module shared with the browser app
 import { completenessContext, inCompleteness, scoreCompleteness, snapshotMetrics } from "../_shared/completeness.js";
 import { etToday, promoWindow, windowContains } from "../_shared/promoCalendar.ts";
@@ -93,6 +107,63 @@ async function latestSnapshotMap(channel: string) {
     // score without sync data rather than failing the run
   }
   return null;
+}
+
+// ---- The marketplaces read from their store pages ----
+//
+// The app's api/listingHealthPages.js, server side: the same reads, the same
+// builder (buildPageMaps). Nothing is asked of a store. Null when a read
+// fails: those marketplaces are then left out of the run — no summary, no KPI
+// row — instead of scored on the PIM's fields alone.
+async function loadPageMaps(list: { sku: string }[]) {
+  const db = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
+  // Every row of a read, 1,000 at a time (the API's limit), in a stable order.
+  // deno-lint-ignore no-explicit-any
+  async function readAll(table: string, columns: string, filter: (q: any) => any, order: string[]) {
+    const out: Record<string, unknown>[] = [];
+    for (let from = 0; ; from += 1000) {
+      let q = filter(db.from(table).select(columns));
+      for (const o of order) q = q.order(o);
+      const { data, error } = await q.range(from, from + 999);
+      if (error) throw new Error(`${table}: ${error.message}`);
+      out.push(...(data ?? []));
+      if (!data || data.length < 1000) break;
+    }
+    return out;
+  }
+  // One run reads each thing once.
+  const memo = new Map<string, Promise<unknown>>();
+  const sharedLoad = (key: string, loader: () => Promise<unknown>) => {
+    if (!memo.has(key)) memo.set(key, loader());
+    return memo.get(key);
+  };
+  const alignment = createPriceAlignment({ db, sharedLoad });
+  const targets = alignTargets(WIX_SITES) as Record<string, unknown>;
+
+  const [aliases, amazon, links, readings, inventory, ...reports] = await Promise.all([
+    // deno-lint-ignore no-explicit-any
+    readAll("product_aliases", "id, sku, marketplace, alias", (q: any) => q.in("marketplace", PAGE_ALIAS_NAMES), ["id"]),
+    // deno-lint-ignore no-explicit-any
+    readAll("amazon_links", "marketplace, sku, seller_sku, asin", (q: any) => q, ["marketplace", "sku"]),
+    // deno-lint-ignore no-explicit-any
+    readAll("product_where_to_buy", "sku, retailer, url", (q: any) => q.in("retailer", PAGE_HEALTH_RETAILERS), ["sku", "retailer"]),
+    alignment.pageReadings() as Promise<{ retailer: string }[]>,
+    // deno-lint-ignore no-explicit-any
+    readAll("product_inventory", "market, sku, available", (q: any) => q, ["market", "sku"]),
+    // A store's report failing leaves its price unjudged, nothing else.
+    ...(PAGE_HEALTH_RETAILERS as string[]).map((retailer) => alignment.latestReport(targets[retailer]).catch(() => null)),
+  ]);
+  const stock: Record<string, Map<string, number>> = { ca: new Map(), us: new Map() };
+  for (const r of inventory as { market: string; sku: string; available: number | null }[]) stock[r.market]?.set(r.sku, Number(r.available) || 0);
+  return buildPageMaps({
+    products: list,
+    aliases,
+    amazon,
+    links,
+    readings: readings.filter((r) => (PAGE_HEALTH_RETAILERS as string[]).includes(r.retailer)),
+    reports: Object.fromEntries((PAGE_HEALTH_RETAILERS as string[]).map((retailer, i) => [retailer, reports[i]])),
+    stock,
+  });
 }
 
 // ---- Channel pulls (mirror the browser flows in bestbuySync/walmartSync) ----
@@ -297,7 +368,14 @@ async function runRefresh() {
     const list = await restSelect(
       "products?select=*,product_media(id,storage_path,media_type,is_primary,display_order,image_role,language,document_type)&limit=2000",
     );
+    // The marketplaces read from their store pages: left out of this run when
+    // they cannot be read, and the run says so.
+    const pageMaps = await loadPageMaps(list).catch((err) => {
+      report.errors.push(`page marketplaces: ${(err as Error)?.message ?? err}`);
+      return null;
+    });
     const { perMarketplaceData } = buildListingHealthData(list, {
+      pageMaps,
       wayfairMap: await latestSnapshotMap("wayfair"),
       wayfairUsaMap: await latestSnapshotMap("wayfair_usa"),
       bestbuyMap: await latestSnapshotMap("bestbuy"),

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { supabase } from '@/lib/supabase';
-import { MARKETPLACES, API_MARKETPLACE_KEYS } from '../lib/listingHealth';
+import { MARKETPLACES, SCORED_MARKETPLACE_KEYS } from '../lib/listingHealth';
 import {
   computeListingHealth,
   persistHealthSummaries,
@@ -16,7 +16,7 @@ const SYNC_CHANNELS = ['wayfair', 'bestbuy', 'walmart_us', 'walmart_ca'];
 const SUMMARY_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 
 function summariesAreStale(summaries) {
-  return API_MARKETPLACE_KEYS.some((k) => {
+  return SCORED_MARKETPLACE_KEYS.some((k) => {
     const s = summaries[k];
     return !s || Date.now() - new Date(s.runAt).getTime() > SUMMARY_MAX_AGE_MS;
   });
@@ -42,7 +42,7 @@ async function latestHealthSummaries() {
     .select('target, run_at, total, top_offenders')
     .eq('channel', 'listing_health')
     .order('run_at', { ascending: false })
-    .limit(40);
+    .limit(120); // 18 targets; the daily runs write theirs twice a day
 
   const byMarketplace = {};
   for (const row of data ?? []) {
@@ -62,7 +62,7 @@ async function latestHealthSummaries() {
 
 // Channel-side checks that can't be fixed by editing PIM content — everything
 // else in topIssues is a genuine content gap (missing field/image/section).
-const CHANNEL_ONLY_ISSUE = /^(linked_to_|listed_on_|bb_|wm_|wayfair_)/;
+const CHANNEL_ONLY_ISSUE = /^(linked_to_|listed_on_|bb_|wm_|wayfair_|pg_)/;
 
 function buildContentGaps(summaries) {
   const bySeverity = { critical: 3, major: 2, minor: 1 };

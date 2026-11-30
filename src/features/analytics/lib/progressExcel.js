@@ -9,7 +9,7 @@
 // Pure: the reads are in api/progressExcel.js. Nothing is scored again — the
 // numbers are the daily snapshots'.
 
-import { BAD_UNDER, change, checkInfo, compareListings, issuesByCheck, listingsOf, sortListings, sumStandings } from './progress.js';
+import { BAD_UNDER, change, checkInfo, compareListings, issuesByCheck, listingsOf, sortListings, sumScopes } from './progress.js';
 
 const BAD_FILL = 'FCE8E6';
 const GOOD_FILL = 'E6F4EA';
@@ -43,7 +43,8 @@ export function progressSheets({ rows, details, products, week, labelOf, date })
 
   // ---- summary ----
   const standRow = (label, now, before) => [label, n(now?.total), n(now?.complete), frac(now?.pct), n(now?.left), n(now?.bad), n(now?.issues), n(change(now, before, 'issues'))];
-  const all = channels.length > 1 ? { now: sumStandings(channels.map((r) => r.now)), before: sumStandings(channels.map((r) => r.before)) } : null;
+  // The marketplaces together: one that joined during the week is in the totals, not in the week's change (sumScopes).
+  const all = channels.length > 1 ? sumScopes(channels) : null;
   const summary = {
     name: 'Summary',
     title: `Progress to 100% — ${week.name}`,

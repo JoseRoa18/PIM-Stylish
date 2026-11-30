@@ -597,5 +597,7 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
     return classifySnapshot({ run_at: data[0].run_at, results }, outOfScope);
   }
 
-  return { loadExpectedPrices, loadPriceChangeDays, latestReport, dropPageReadings };
+  // `pageReadings`: the stores' last page readings, the shared read itself
+  // (Listing Health's page marketplaces read the same rows, 2026-11-30).
+  return { loadExpectedPrices, loadPriceChangeDays, latestReport, dropPageReadings, pageReadings };
 }

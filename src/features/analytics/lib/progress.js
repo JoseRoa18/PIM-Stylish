@@ -18,14 +18,14 @@
 // Pure: the reads are in api/kpi.js.
 
 import { CHECKS, GROUPS } from '@/features/products/lib/completeness';
-import { MARKETPLACES, marketplaceChecks } from '@/features/dashboard/lib/listingHealth';
+import { MARKETPLACES, HEALTH_ORDER, marketplaceChecks } from '@/features/dashboard/lib/listingHealth';
 import { addDays, formatShort, parseDateKey, toDateKey, weekStart, weekTag } from './weekly';
 
 /** A listing under this score is "bad". */
 export const BAD_UNDER = 70;
 
-// The marketplaces in the order of Listing Health's tabs.
-const ORDER = ['wix', 'wix_sinksdirect_us', 'wix_stylish_ca', 'wix_stylish_us', 'wix_azuni_ca', 'wayfair', 'wayfair_usa', 'bestbuy', 'walmart_ca', 'walmart_us'];
+// The marketplaces in the order of Listing Health's views: the Wix stores, then the marketplaces.
+const ORDER = HEALTH_ORDER;
 const rank = (key) => (ORDER.includes(key) ? ORDER.indexOf(key) : ORDER.length);
 
 const PIM_CHECKS = Object.fromEntries(CHECKS.map((c) => [c.key, { key: c.key, label: c.label, where: `${c.group} › ${c.section}`, tab: GROUPS[c.group]?.tab ?? null }]));
@@ -152,7 +152,9 @@ export function weeklyStandings(index, scope, weeks = 12, today = new Date()) {
     const e = i === 0 ? today : addDays(s, 6);
     const row = rowAt(index, scope, e, { from: s });
     const inWeek = row && row.snapshot_date >= toDateKey(s);
-    out.push({ week: s, key: toDateKey(s), label: weekTag(s), range: `${formatShort(s)} – ${formatShort(addDays(s, 6))}`, standing: inWeek ? standingOf(scope, row) : null });
+    // `scored`: the scope had been snapshotted by the end of that week (a
+    // marketplace that joined later was not measured then — sumScopes).
+    out.push({ week: s, key: toDateKey(s), label: weekTag(s), range: `${formatShort(s)} – ${formatShort(addDays(s, 6))}`, standing: inWeek ? standingOf(scope, row) : null, scored: Boolean(row) });
   }
   return out;
 }
@@ -178,6 +180,31 @@ export function sumStandings(list) {
 export function sumWeekly(seriesList) {
   if (!seriesList.length) return [];
   return seriesList[0].map((point, i) => ({ ...point, standing: sumStandings(seriesList.map((s) => s[i]?.standing ?? null)) }));
+}
+
+/**
+ * Every marketplace together in the selected week, from their scopeInWeek rows
+ * (with `series`): { now, before, series, joined }.
+ * A marketplace that had not been scored yet at a point is left out of that
+ * point: it was not measured then, which is not an unknown number (the eight
+ * read from their store pages joined on 2026-11-30, and the ten before them
+ * keep their history). One that joined DURING the week enters the week's
+ * starting point as it joined, so joining moves the totals and never the
+ * week's change; `joined` names those. A number a scored marketplace lacks is
+ * still unknown in the sum (sumStandings).
+ */
+export function sumScopes(rows) {
+  const scored = rows.filter((r) => r.nowRow);
+  const weeks = rows[0]?.series ?? [];
+  return {
+    now: sumStandings(scored.map((r) => r.now)),
+    before: sumStandings(scored.map((r) => (r.beforeRow ? r.before : r.now))),
+    series: weeks.map((point, i) => {
+      const points = rows.map((r) => r.series?.[i]).filter((p) => p?.scored);
+      return { ...point, standing: points.length ? sumStandings(points.map((p) => p.standing ?? null)) : null };
+    }),
+    joined: scored.filter((r) => !r.beforeRow).map((r) => r.scope.label),
+  };
 }
 
 /** The checks listings fail most at `now`, each with its change since `before`: [{ key, label, where, count, delta }]. */

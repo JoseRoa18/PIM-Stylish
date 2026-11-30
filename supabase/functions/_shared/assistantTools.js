@@ -36,6 +36,7 @@ import { promoWindow, PROMO_DATE_COLUMNS } from "./promoCalendar.ts";
 import { PRICE_KEYS, priceNotes, priceProblems } from "./priceRules.js";
 import { completenessContext, inCompleteness, scoreCompleteness } from "./completeness.js";
 import { buildListingHealthData, extractWixData, MARKETPLACES } from "./listingHealth.js";
+import { buildPageMaps, pageFound, readStores, PAGE_HEALTH_RETAILERS, PAGE_MARKETPLACE_KEYS } from "./listingHealthPages.js";
 import { alignTargets, createPriceAlignment } from "./priceAlignmentReport.js";
 import { alignmentSummary } from "./alignmentSummary.js";
 import { WIX_SITES } from "./wixSites.ts";
@@ -896,19 +897,19 @@ async function restJson(ctx, path) {
 // counts a value written Wayfair's way as a difference. So every failing
 // check goes back with what it looked at and the value it found there.
 const HEALTH_HOW_TO_READ =
-  "Each failing check says what it looked at. looks_at \"pim\": the PIM's own field is empty or short — it says nothing about the store's page, which may already show it. \"store\": what the store showed when the PIM last read it (store_read_at). \"store_vs_pim\": the store shows one value and the PIM holds another — a difference, often only the marketplace's own wording or format, not something missing. \"link\": the PIM has no link or offer for the product on that store; with switched_off the team turned that store off for this product, so it is expected. `found` is what the check read. Report each one as that, with its value — never as \"missing on the store\" unless looks_at is \"store\". Wayfair's \"Spec Attributes in Sync\" keeps only the names of the attributes that differ, not the two values: Wayfair may hold the same fact in its own wording, or a value the team set there on purpose, so the list is not a list of errors. The two values are side by side on the product page › Marketplaces › the Wayfair card › \"Review push…\" (editors), which shows Wayfair's current value next to the PIM's and sends nothing until the person confirms. Sinks Direct Canada is scored on the copy of its page the PIM last pulled (store_read_at), which can be weeks old.";
+  "Each failing check says what it looked at. looks_at \"pim\": the PIM's own field is empty or short — it says nothing about the store's page, which may already show it. \"store\": what the store showed when the PIM last read it (store_read_at). \"store_vs_pim\": the store shows one value and the PIM holds another — a difference, often only the marketplace's own wording or format, not something missing. \"link\": the PIM has no link or offer for the product on that store; with switched_off the team turned that store off for this product, so it is expected. `found` is what the check read. Report each one as that, with its value — never as \"missing on the store\" unless looks_at is \"store\". Wayfair's \"Spec Attributes in Sync\" keeps only the names of the attributes that differ, not the two values: Wayfair may hold the same fact in its own wording, or a value the team set there on purpose, so the list is not a list of errors. The two values are side by side on the product page › Marketplaces › the Wayfair card › \"Review push…\" (editors), which shows Wayfair's current value next to the PIM's and sends nothing until the person confirms. Sinks Direct Canada is scored on the copy of its page the PIM last pulled (store_read_at), which can be weeks old. Amazon, Home Depot, Rona, Lowe's, Menards and BB&B / Overstock are NOT connected to the PIM (connected: false): nothing of a listing's content there (title, description, photos, attributes) is ever read, so say nothing about it. Their checks are of three kinds, named in `where`: \"Listing\" = whether the PIM holds the product's id there or a working link to its page (looks_at \"link\": no id and no link is not proof that the marketplace does not list it); \"Store page\" = what the product's page on the store showed when it was last read (store_read_at) — it opens, it shows this product, it is in stock, its price against the expected one; \"PIM data\" = the PIM's own fields, which say nothing about the store.";
 
 // The product's "Excluded marketplaces" switch of each scored store (the Wix
 // stores have none: they carry every product of their brand).
-const HEALTH_EXCLUSION_KEY = { wayfair: "wayfair_ca", wayfair_usa: "wayfair_us", bestbuy: "bestbuy", walmart_us: "walmart_us", walmart_ca: "walmart_ca" };
-const HEALTH_LINK_CHECKS = new Set(["linked_to_wix", "linked_to_wayfair", "linked_to_wayfair_usa", "listed_on_bestbuy", "listed_on_walmart", "ws_listed"]);
-const HEALTH_COMPARE_CHECKS = new Set(["wayfair_specs_synced", "wayfair_usa_specs_synced", "bb_price_matches", "ws_price_aligned"]);
+const HEALTH_EXCLUSION_KEY = { wayfair: "wayfair_ca", wayfair_usa: "wayfair_us", bestbuy: "bestbuy", walmart_us: "walmart_us", walmart_ca: "walmart_ca", ...Object.fromEntries(PAGE_MARKETPLACE_KEYS.map((k) => [k, k])) };
+const HEALTH_LINK_CHECKS = new Set(["linked_to_wix", "linked_to_wayfair", "linked_to_wayfair_usa", "listed_on_bestbuy", "listed_on_walmart", "ws_listed", "pg_listed", "pg_link"]);
+const HEALTH_COMPARE_CHECKS = new Set(["wayfair_specs_synced", "wayfair_usa_specs_synced", "bb_price_matches", "ws_price_aligned", "pg_price_aligned"]);
 
 /** What a Listing Health check looks at. `storeCopy` = the checks ran on the copy of the store's own page (Sinks Direct Canada). */
 function healthLooksAt(key, storeCopy) {
   if (HEALTH_LINK_CHECKS.has(key)) return "link";
   if (HEALTH_COMPARE_CHECKS.has(key)) return "store_vs_pim";
-  if (storeCopy || /^(bb_|wm_|ws_)/.test(key)) return "store";
+  if (storeCopy || /^(bb_|wm_|ws_|pg_)/.test(key)) return "store";
   return "pim";
 }
 
@@ -920,7 +921,13 @@ const countOf = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
 const tabsOf = (titles) => (Array.isArray(titles) && titles.length ? `the page's tabs are: ${titles.map((t) => shortText(t, 40)).join(", ")}` : "the page has no info tabs");
 
 /** The value a failing check read, in a few words. */
-function healthFound(key, { looksAt, subject, media, snapshot, switchedOff }) {
+function healthFound(key, { looksAt, subject, media, snapshot, switchedOff, page }) {
+  // A marketplace read from its store pages: the builder's own sentence.
+  if (key.startsWith("pg_")) {
+    if (key === "pg_listed" && switchedOff) return "switched off by the team for this product (Excluded marketplaces): no listing is expected";
+    return pageFound(key, page) ?? "nothing was read";
+  }
+  if (key === "map_cad" || key === "map_usd") return `MAP ${key === "map_usd" ? "USD" : "CAD"} is empty in the PIM`;
   const where = looksAt === "store" ? "on the store's page" : "in the PIM";
   const s = snapshot ?? {};
   const images = (media ?? []).filter((m) => m.media_type === "image").length;
@@ -1029,7 +1036,10 @@ async function listingHealth(ctx, input) {
   const only = (value) => new Map(value ? [[sku, value]] : []);
 
   const pim = scoreCompleteness(product, media.rows, completenessContext(upcs.map((p) => ({ sku: p.sku, attributes: { upc: p.upc } }))));
+  // The marketplaces the PIM is not connected to: left out when they cannot be read.
+  const pageMaps = await pageMapsOf(ctx, sku).catch(() => null);
   const { perMarketplaceData } = buildListingHealthData([{ ...product, product_media: media.rows }], {
+    pageMaps,
     wayfairMap: only(item.wayfair),
     wayfairUsaMap: only(item.wayfair_usa),
     bestbuyMap: only(item.bestbuy),
@@ -1054,9 +1064,12 @@ async function listingHealth(ctx, input) {
     const snapshot = key === "wix" ? null : item[key] ?? null;
     const exclusion = HEALTH_EXCLUSION_KEY[key];
     const switchedOff = Boolean(exclusion) && Array.isArray(product.channel_exclusions) && product.channel_exclusions.includes(exclusion);
-    const readAt = wix ? wix._wix_fetched_at : snapshot ? readAtOf.get(key) ?? null : null;
+    // A marketplace read from its pages: the newest reading of the product's pages there.
+    const pageReadAt = readStores(scored.page).map((s) => s.readAt).filter(Boolean).sort().at(-1) ?? null;
+    const readAt = wix ? wix._wix_fetched_at : snapshot ? readAtOf.get(key) ?? null : pageReadAt;
     stores.push({
       store: def.label,
+      ...(def.dataSource === "page" ? { connected: false, ...(scored.page?.idText ? { id_there: scored.page.idText } : {}) } : {}),
       score: scored.result.score,
       listed: scored.source !== "not_linked",
       ...(switchedOff ? { switched_off: true } : {}),
@@ -1065,9 +1078,10 @@ async function listingHealth(ctx, input) {
         const looksAt = healthLooksAt(i.key, Boolean(wix));
         return {
           check: i.label,
+          ...(def.dataSource === "page" ? { where: i.category } : {}),
           severity: i.severity,
           looks_at: looksAt,
-          found: healthFound(i.key, { looksAt, subject, media: subjectMedia, snapshot, switchedOff }),
+          found: healthFound(i.key, { looksAt, subject, media: subjectMedia, snapshot, switchedOff, page: scored.page }),
         };
       }),
     });
@@ -1086,6 +1100,40 @@ async function listingHealth(ctx, input) {
     stores,
     ...(notSold.length ? { not_sold_on: notSold } : {}),
   };
+}
+
+// One product on the marketplaces the PIM is not connected to: the ids and
+// page links the PIM keeps for it, the last reading of each of its pages, our
+// own stock and Price Alignment's report of each store — the reads of
+// health-refresh's loadPageMaps, for this product alone.
+async function pageMapsOf(ctx, sku) {
+  const reportOf = (retailer) => {
+    try {
+      const a = alignmentOf(ctx);
+      return a.latestReport(a.targets[retailer]).catch(() => null);
+    } catch {
+      return Promise.resolve(null); // no price report here: the price is left unjudged
+    }
+  };
+  const [aliases, amazon, links, readings, inventory, ...reports] = await Promise.all([
+    rest(ctx, `product_aliases?select=sku,marketplace,alias&sku=eq.${q(sku)}`),
+    rest(ctx, `amazon_links?select=marketplace,sku,seller_sku,asin&sku=eq.${q(sku)}`),
+    rest(ctx, `product_where_to_buy?select=sku,retailer,url&sku=eq.${q(sku)}`),
+    rest(ctx, `where_to_buy_readings?select=sku,retailer,url,verdict,sku_check,page_model,page_note,price,currency,in_stock,read_at&sku=eq.${q(sku)}`),
+    rest(ctx, `product_inventory?select=market,sku,available&sku=eq.${q(sku)}`),
+    ...PAGE_HEALTH_RETAILERS.map(reportOf),
+  ]);
+  const stock = { ca: new Map(), us: new Map() };
+  for (const r of inventory.rows) stock[r.market]?.set(r.sku, Number(r.available) || 0);
+  return buildPageMaps({
+    products: [{ sku }],
+    aliases: aliases.rows,
+    amazon: amazon.rows,
+    links: links.rows,
+    readings: readings.rows,
+    reports: Object.fromEntries(PAGE_HEALTH_RETAILERS.map((retailer, i) => [retailer, reports[i]])),
+    stock,
+  });
 }
 
 // ── price_alignment ─────────────────────────────────────────────────────────
