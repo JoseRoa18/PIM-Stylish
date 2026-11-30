@@ -29,11 +29,11 @@ export const ASSISTANT_TABLES = {
   wix_links: { key: "site,sku", note: "The product's id on each Wix store (site)." },
   product_inventory: {
     key: "market,sku",
-    note: "Stock cache from Odoo, refreshed every 5 minutes: one row per market (ca = Cambridge CBG, us = Atlanta ATL) and sku. `available` = units that can be sold; `eta` = next expected arrival of open purchase orders; warehouses JSON has on_order / expected / late. A product with NO row is 'not tracked' (not in Odoo), never 0.",
+    note: "Stock cache from Odoo, refreshed every 5 minutes: one row per market (ca = Cambridge CBG, us = Atlanta ATL) and sku. `available` / `on_hand` = OUR warehouse of that country, the units that can be sold: what every channel ships from, Amazon's seller-fulfilled orders (FBM) included. `eta` = next expected arrival of open purchase orders. warehouses JSON, by Odoo warehouse code: the market's own (CBG / ATL: on_hand, available, free, buildable, on_order / expected / late) and what AMAZON ITSELF HOLDS for FBA — AMZCAN (Odoo's AMZ-CAN) in the ca row, AMZUSA (AMZ-USA) in the us row: { on_hand, available, fba: true }, never part of the row's `available`. Read or filter it as warehouses->AMZCAN->available (e.g. filters [\"market=eq.ca\", \"warehouses->AMZCAN->available=gt.0\"]; in select, fba:warehouses->AMZCAN->available). The FBA figure is Odoo's count of that warehouse, not Amazon's own live number; a row without the entry has no FBA figure. A product with NO row is 'not tracked' (not in Odoo), never 0.",
   },
   product_sales: {
     key: "market,sku",
-    note: "Units sold cache from Odoo, refreshed every hour: one row per market and sku that sold in the last 90 days (units_30, units_90, channels JSON = { marketplace: { u30, u90 } }). No row = sold nothing. For totals use the sales_overview tool.",
+    note: "Units sold cache from Odoo, refreshed every hour: one row per market and sku that sold in the last 90 days (units_30, units_90, channels JSON = { marketplace: { u30, u90 } }). Amazon is two marketplaces there: 'Amazon FBA' (shipped by Amazon from the stock it holds) and 'Amazon FBM' (shipped by us from our warehouse). No row = sold nothing. For totals use the sales_overview tool.",
   },
   product_history: { key: "id", note: "Field-by-field change history of products (field, old_value, new_value, actor_email, changed_at)." },
   product_where_to_buy: { key: "sku,retailer", note: "The PIM's own WHERE TO BUY links: one per product and retailer." },

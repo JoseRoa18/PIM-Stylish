@@ -97,7 +97,7 @@ export const ASSISTANT_TOOLS = [
   {
     name: "product_details",
     description:
-      "Everything the PIM holds about ONE product, by its exact SKU: its fields and attributes, prices and costs at every level, the family's other variants, a summary of its images / videos / documents, its ids on the marketplaces (aliases, Amazon, Wix), stock and arrival date per market, units sold in 30 / 90 days per marketplace, its Where to Buy links with their last check, and the promotions it is in. Call this whenever a question is about a single product. Use find_products first if you do not have the exact SKU. The long texts (descriptions, bullets, keywords, care and warranty texts) come back only as their lengths unless include_content is true.",
+      "Everything the PIM holds about ONE product, by its exact SKU: its fields and attributes, prices and costs at every level, the family's other variants, a summary of its images / videos / documents, its ids on the marketplaces (aliases, Amazon, Wix), stock and arrival date per market (our warehouse — what every channel and Amazon's FBM orders ship from — and, apart, `amazon_fba`: what Amazon itself holds for FBA), units sold in 30 / 90 days per marketplace (Amazon FBA and Amazon FBM apart), its Where to Buy links with their last check, and the promotions it is in. Call this whenever a question is about a single product. Use find_products first if you do not have the exact SKU. The long texts (descriptions, bullets, keywords, care and warranty texts) come back only as their lengths unless include_content is true.",
     eager_input_streaming: true,
     input_schema: {
       type: "object",
@@ -112,7 +112,7 @@ export const ASSISTANT_TOOLS = [
   {
     name: "sales_overview",
     description:
-      "Units sold in the last 30 and 90 days (from Odoo, refreshed every 3 hours): totals per market, totals per marketplace, and a ranking of products with their stock and how long it lasts at the 90-day pace. Call this for any question about what sells, best or worst sellers, sales by marketplace, or how long the stock of given products will last. Give `skus` to get those products' own numbers by marketplace. A product that sold nothing in 90 days has no numbers here.",
+      "Units sold in the last 30 and 90 days (from Odoo, refreshed every hour): totals per market, totals per marketplace, and a ranking of products with their stock and how long it lasts at the 90-day pace. Call this for any question about what sells, best or worst sellers, sales by marketplace, or how long the stock of given products will last. Give `skus` to get those products' own numbers by marketplace. Amazon is two marketplaces here: \"Amazon FBA\" (shipped by Amazon from the stock it holds) and \"Amazon FBM\" (shipped by us). `stock_available` and `stock_lasts_days` are our own warehouse; `amazon_fba_stock` is what Amazon holds, apart. A product that sold nothing in 90 days has no numbers here.",
     eager_input_streaming: true,
     input_schema: {
       type: "object",
@@ -574,6 +574,43 @@ export async function promotionsOverview(ctx, input) {
 // ── sales ───────────────────────────────────────────────────────────────────
 const MARKET_NAME = { ca: "Canada", us: "USA" };
 
+// A product_inventory row holds two stocks that are never mixed (2026-11-30):
+// the market's own warehouse — `available`, what every channel ships from,
+// Amazon's seller-fulfilled orders (FBM) included — and, as an entry of
+// `warehouses` marked `fba`, what Amazon itself holds for FBA (Odoo's AMZ-CAN /
+// AMZ-USA warehouse). The model is given them under names that say which.
+const OWN_WAREHOUSE = { ca: "CBG", us: "ATL" };
+const FBA_WAREHOUSE_NAME = { AMZCAN: "AMZ-CAN", AMZUSA: "AMZ-USA" };
+
+/** What Amazon holds of the row's product (FBA), or null when the row has no figure. */
+function fbaStock(row) {
+  const found = Object.entries(row?.warehouses ?? {}).find(([, w]) => w && w.fba === true);
+  if (!found) return null;
+  const [code, w] = found;
+  const onHand = Number(w.on_hand) || 0;
+  return {
+    odoo_warehouse: FBA_WAREHOUSE_NAME[code] ?? code,
+    available: Number(w.available) || 0,
+    on_hand: onHand,
+    ...(onHand < 0 ? { note: "Odoo's count of this warehouse is below zero (more FBA orders entered than units transferred to Amazon): the real number is Amazon's own." } : {}),
+  };
+}
+
+/** One stock row for an answer: our warehouse's numbers on top, its detail, and Amazon's FBA stock apart. */
+function stockLine(row) {
+  const { warehouses, market, ...numbers } = row;
+  const code = OWN_WAREHOUSE[market] ?? null;
+  const own = (code && warehouses?.[code]) || Object.values(warehouses ?? {}).find((w) => w && w.fba !== true) || {};
+  // the two numbers the row already gives on top are not said twice
+  const detail = Object.fromEntries(Object.entries(own).filter(([key]) => key !== "on_hand" && key !== "available"));
+  return {
+    market: MARKET_NAME[market] ?? market,
+    ...numbers,
+    our_warehouse: { odoo_warehouse: code, ships: "every channel, Amazon FBM orders included", ...detail },
+    amazon_fba: fbaStock(row) ?? "no figure",
+  };
+}
+
 /** How long the stock lasts at the 90-day pace, in days (null when nothing sold or not tracked). */
 const stockLasts = (available, units90) => (available == null || !(units90 > 0) ? null : Math.round(available / (units90 / 90)));
 
@@ -619,7 +656,7 @@ async function salesOverview(ctx, input) {
     const part = q(wanted.slice(i, i + 150).map(lit).join(","));
     const [p, inv] = await Promise.all([
       rest(ctx, `products?select=sku,model_name&sku=in.(${part})`),
-      rest(ctx, `product_inventory?select=market,sku,available,eta&sku=in.(${part})`),
+      rest(ctx, `product_inventory?select=market,sku,available,eta,warehouses&sku=in.(${part})`),
     ]);
     for (const r of p.rows) names.set(r.sku, r.model_name);
     for (const r of inv.rows) stock.set(`${r.market}|${r.sku}`, r);
@@ -627,6 +664,7 @@ async function salesOverview(ctx, input) {
   for (const market of markets) {
     out.markets[market][skus.length ? "products" : `${input.sort === "least" ? "slowest" : "top"}_${top}_by_${days}_days`] = perMarket[market].map((r) => {
       const inv = stock.get(`${market}|${r.sku}`);
+      const fba = fbaStock(inv);
       return {
         sku: r.sku,
         model: names.get(r.sku) ?? null,
@@ -634,6 +672,7 @@ async function salesOverview(ctx, input) {
         units_90: Number(r.units_90),
         stock_available: inv ? inv.available : "not tracked",
         stock_lasts_days: stockLasts(inv?.available, Number(r.units_90)),
+        ...(fba ? { amazon_fba_stock: fba.available } : {}),
         ...(inv?.eta ? { next_arrival: inv.eta } : {}),
         ...(skus.length ? { by_marketplace: r.channels } : {}),
       };
@@ -751,7 +790,7 @@ async function productDetails(ctx, input) {
       documents: media.rows.filter((m) => m.media_type === "document").map((m) => ({ type: m.document_type, language: m.language ?? "universal", file: m.file_name })),
     },
     marketplace_ids: { aliases: aliases.rows, amazon: amazon.rows, wix_stores: wix.rows },
-    stock: inventory.rows.length ? inventory.rows.map((r) => ({ ...r, market: MARKET_NAME[r.market] ?? r.market })) : "not tracked (Odoo has no active product with this SKU)",
+    stock: inventory.rows.length ? inventory.rows.map(stockLine) : "not tracked (Odoo has no active product with this SKU)",
     sales: sales.rows.length
       ? sales.rows.map((r) => ({
         ...r,

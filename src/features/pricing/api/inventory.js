@@ -13,6 +13,12 @@ import { logActivity } from '@/features/activity/api/activityLog';
  * `warehouses[code]` also keeps `free`, `buildable` and `incoming`.
  * A SKU without a row is a product Odoo does not have: not tracked —
  * unknown, not zero.
+ *
+ * `warehouses` can hold a second entry, marked `fba` (2026-11-30): what Amazon
+ * itself holds of the product in that country — Odoo's AMZ-CAN (AMZCAN) /
+ * AMZ-USA (AMZUSA) warehouse. It is never part of `available` / `on_hand`
+ * (those stay our own warehouse, what an FBM order ships from) and no screen
+ * shows it: the assistant answers from it. `ownWarehouse` picks ours.
  */
 export const STOCK_MARKETS = { ca: 'Canada', us: 'USA' };
 /** The Odoo warehouse each market's stock is read from. */
@@ -133,6 +139,15 @@ export function describeInventoryPull(data) {
 }
 
 /**
+ * [code, numbers] of the row's own warehouse (CBG / ATL) — never the entry of
+ * what Amazon holds for FBA, whichever comes first in the JSON. [] when the
+ * row has none.
+ */
+function ownWarehouse(stock) {
+  return Object.entries(stock?.warehouses ?? {}).find(([, w]) => w?.fba !== true) ?? [];
+}
+
+/**
  * What is on order for a stock row (user, 2026-11-11: "llega el…"): the units
  * of Odoo's open purchase orders not received yet and the next date Odoo
  * expects them — { qty, date, day ("Nov 27"), late } — or null when nothing
@@ -140,7 +155,7 @@ export function describeInventoryPull(data) {
  * the purchase, which lands in the vendor's warehouse of that country first.
  */
 export function onOrder(stock) {
-  const w = Object.values(stock?.warehouses ?? {})[0];
+  const [, w] = ownWarehouse(stock);
   const date = w?.expected ?? stock?.eta ?? null;
   if (!date) return null;
   const day = /^\d{4}-\d{2}-\d{2}$/.test(date)
@@ -159,7 +174,7 @@ export function arrivalText(stock) {
 /** Tooltip for one product_inventory row (or null = not tracked). */
 export function describeStock(stock, market) {
   if (!stock) return NOT_TRACKED[market] ?? 'Not tracked';
-  const [code, w] = Object.entries(stock.warehouses ?? {})[0] ?? [];
+  const [code, w] = ownWarehouse(stock);
   const where = `Odoo · ${code ?? STOCK_WAREHOUSES[market] ?? market}`;
   // Odoo's own sum: free finished units + what can be built from components.
   const how = w?.free != null && w?.buildable ? ` (${w.free} free + ${w.buildable} buildable)` : '';

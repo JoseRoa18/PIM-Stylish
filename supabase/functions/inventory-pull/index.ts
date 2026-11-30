@@ -29,6 +29,21 @@
 // product Odoo does not have (no record, or an archived one) has NO row —
 // "not tracked", which is not 0 — and is listed in the report's `notInOdoo`.
 //
+// What Amazon itself holds (FBA) is kept APART (user, 2026-11-30: "AMZ-CAN es
+// el inventario FBA y CBG es el inventario FBM de Amazon … que PIM pueda y sepa
+// diferenciar eso"): Odoo's own warehouse per country — AMZ-CAN (code AMZCAN)
+// and AMZ-USA (AMZUSA) — goes into the same row as one more entry of
+// `warehouses`, marked `fba`: { "AMZCAN": { on_hand, available, fba: true } }.
+// It is NEVER part of the row's `available` / `on_hand`, which stay the
+// market's own warehouse (what an FBM order and every other channel ship
+// from), so nothing that reads the stock changes. The figure is Odoo's count
+// of that warehouse — units on hand less reserved in its internal locations,
+// the EOS ScoreCard's own reading (scorecard-fill `warehouseStock`) — kept by
+// the transfers sent to Amazon, the FBA orders and adjustments: not a live
+// read of Seller Central. A tracked product with nothing there reads 0; when
+// the Amazon warehouse cannot be read the entry is left out (no figure, which
+// is not 0) and the market's own stock still goes in.
+//
 // Matching: the PIM's SKU = Odoo's default_code, exact, then ignoring case —
 // the DASH is kept (dashed and undashed SKUs are DIFFERENT brands here). Two
 // Odoo records of one SKU are added up.
@@ -61,10 +76,12 @@ function json(body: unknown, status = 200) {
 
 const SOURCE = "Odoo";
 const FIELD = "Available for Use";
-// The warehouse each market's stock is read from (Odoo's warehouse code).
-const MARKETS: Record<string, { label: string; warehouse: string }> = {
-  ca: { label: "Canada", warehouse: "CBG" },
-  us: { label: "USA", warehouse: "ATL" },
+// The warehouse each market's stock is read from (Odoo's warehouse code), and
+// `fba`: the warehouse that holds what Amazon itself ships in that country —
+// kept apart in the row, never added to the market's stock.
+const MARKETS: Record<string, { label: string; warehouse: string; fba: string }> = {
+  ca: { label: "Canada", warehouse: "CBG", fba: "AMZCAN" },
+  us: { label: "USA", warehouse: "ATL", fba: "AMZUSA" },
 };
 const NO_FILE = "The stock now comes from Odoo (Calculated Inventory, Available for Use): the Canada inventory file is no longer read.";
 
@@ -75,6 +92,8 @@ type OdooRow = { id: number; default_code: string; qty_available: number; finish
 type Stock = { on_hand: number; free: number; buildable: number; available: number; incoming: number; spellings: string[]; ids: number[] };
 // What is on order for a product: the units not received yet and the next date Odoo expects them.
 type OnOrder = { qty: number; date: string; late: boolean };
+// What Amazon holds of a product (FBA), by Odoo's count of that warehouse.
+type Held = { on_hand: number; available: number };
 
 // The role claim of a JWT, read without a signature check — it only picks
 // which real check to run on the bearer.
@@ -125,14 +144,18 @@ async function odooClient(): Promise<Odoo> {
 
 // The markets' warehouses by code. Odoo keeps an archived twin of CBG under
 // the other company: only the active one counts, and two active ones with
-// one code would be a wrong guess, so that fails.
+// one code would be a wrong guess, so that fails. The Amazon (FBA) warehouses
+// are an extra: one that is missing, or doubled, is left out and its market
+// goes in without the FBA figure.
 async function findWarehouses(odoo: Odoo): Promise<Record<string, Warehouse>> {
   const codes = [...new Set(Object.values(MARKETS).map((m) => m.warehouse))];
-  const rows = await odoo("stock.warehouse", "search_read", [[["code", "in", codes]]], { fields: ["id", "code", "name", "company_id"] }) as
+  const extras = [...new Set(Object.values(MARKETS).map((m) => m.fba))];
+  const rows = await odoo("stock.warehouse", "search_read", [[["code", "in", [...codes, ...extras]]]], { fields: ["id", "code", "name", "company_id"] }) as
     { id: number; code: string; name: string; company_id: [number, string] }[];
   const out: Record<string, Warehouse> = {};
-  for (const code of codes) {
+  for (const code of [...codes, ...extras]) {
     const found = rows.filter((r) => r.code === code);
+    if (found.length !== 1 && extras.includes(code)) continue;
     if (found.length === 0) throw new Error(`Odoo has no active warehouse with the code ${code}.`);
     if (found.length > 1) throw new Error(`Odoo has ${found.length} active warehouses with the code ${code}.`);
     out[code] = { id: found[0].id, code, name: found[0].name, company: found[0].company_id[1], companyId: found[0].company_id[0] };
@@ -216,7 +239,33 @@ async function readOnOrder(odoo: Odoo, companyId: number, companies: number[], s
   return out;
 }
 
-async function pullMarket(market: string, odoo: Odoo, warehouse: Warehouse, companies: number[], skus: string[], supabase: Client, dryRun: boolean): Promise<Report> {
+// What Amazon itself holds (FBA) of the market's products: the units in the
+// internal locations of Odoo's Amazon warehouse — on hand, and on hand less
+// reserved — by PIM SKU. One grouped read; the products are the ones the
+// market's own read already found (`stock`), so a product of that warehouse
+// the PIM does not have is skipped. A product with nothing there is not in
+// the answer (the caller writes 0). The on-hand count is kept as Odoo has it,
+// below zero included (more FBA orders entered than units transferred).
+async function readFba(odoo: Odoo, fba: Warehouse, companies: number[], stock: Map<string, Stock>): Promise<Map<string, Held>> {
+  const skuOf = new Map<number, string>();
+  for (const [sku, s] of stock) for (const id of s.ids) skuOf.set(id, sku);
+  const groups = await odoo("stock.quant", "read_group", [[["location_id.warehouse_id", "=", fba.id], ["location_id.usage", "=", "internal"]], ["quantity:sum", "reserved_quantity:sum"], ["product_id"]],
+    { lazy: false, context: { allowed_company_ids: companies } }) as { product_id: [number, string] | false; quantity: number; reserved_quantity: number }[];
+  const sums = new Map<string, { qty: number; reserved: number }>();
+  for (const g of groups) {
+    const sku = g.product_id ? skuOf.get(g.product_id[0]) : undefined;
+    if (!sku) continue;
+    const t = sums.get(sku) ?? { qty: 0, reserved: 0 };
+    t.qty += num(g.quantity);
+    t.reserved += num(g.reserved_quantity);
+    sums.set(sku, t);
+  }
+  const out = new Map<string, Held>();
+  for (const [sku, t] of sums) out.set(sku, { on_hand: Math.round(t.qty), available: Math.max(0, Math.floor(t.qty - t.reserved + 1e-9)) });
+  return out;
+}
+
+async function pullMarket(market: string, odoo: Odoo, warehouse: Warehouse, fba: Warehouse | null, companies: number[], skus: string[], supabase: Client, dryRun: boolean): Promise<Report> {
   const base = {
     market, label: MARKETS[market].label, place: `Odoo warehouse ${warehouse.code}`, source: SOURCE,
     warehouse: warehouse.code, warehouseName: warehouse.name, company: warehouse.company, field: FIELD,
@@ -235,6 +284,18 @@ async function pullMarket(market: string, odoo: Odoo, warehouse: Warehouse, comp
     onOrderError = (err as Error).message;
   }
 
+  // Amazon's own stock (FBA) is an extra too: when it cannot be read the
+  // rows go in without that entry — no figure, which is not 0.
+  let held: Map<string, Held> | null = null;
+  let fbaError: string | null = fba ? null : `Odoo has no single active warehouse with the code ${MARKETS[market].fba}.`;
+  if (fba) {
+    try {
+      held = await readFba(odoo, fba, companies, stock);
+    } catch (err) {
+      fbaError = (err as Error).message;
+    }
+  }
+
   const upserts = [...stock].map(([sku, s]) => {
     // Whole units that can be sold: never a fraction, never below 0.
     const available = Math.max(0, Math.floor(s.available + 1e-9));
@@ -242,7 +303,10 @@ async function pullMarket(market: string, odoo: Odoo, warehouse: Warehouse, comp
     const coming = onOrder.get(sku) ?? null;
     return {
       market, sku, on_hand: onHand, available,
-      warehouses: { [warehouse.code]: { on_hand: onHand, available, free: Math.round(s.free), buildable: Math.round(s.buildable), incoming: Math.round(s.incoming), ...(coming ? { on_order: coming.qty, expected: coming.date, late: coming.late } : {}) } },
+      warehouses: {
+        [warehouse.code]: { on_hand: onHand, available, free: Math.round(s.free), buildable: Math.round(s.buildable), incoming: Math.round(s.incoming), ...(coming ? { on_order: coming.qty, expected: coming.date, late: coming.late } : {}) },
+        ...(fba && held ? { [fba.code]: { ...(held.get(sku) ?? { on_hand: 0, available: 0 }), fba: true } } : {}),
+      },
       source: "odoo", source_sku: s.spellings.join(", "), eta: coming?.date ?? null, dropped_at: null, synced_at: syncedAt,
     };
   });
@@ -256,6 +320,9 @@ async function pullMarket(market: string, odoo: Odoo, warehouse: Warehouse, comp
     onOrder: onOrder.size,
     onOrderLate: [...onOrder.values()].filter((o) => o.late).length,
     ...(onOrderError ? { onOrderError } : {}),
+    // What Amazon holds (FBA), apart from the numbers above.
+    ...(fba && held ? { fba: { warehouse: fba.code, warehouseName: fba.name, products: [...held.values()].filter((h) => h.available > 0).length, units: [...held.values()].reduce((a, h) => a + h.available, 0) } } : {}),
+    ...(fbaError ? { fbaError } : {}),
     syncedAt,
   };
 
@@ -344,7 +411,7 @@ Deno.serve(async (req) => {
     try {
       odoo = await odooClient();
       warehouses = await findWarehouses(odoo);
-      companies = [...new Set(Object.values(warehouses).map((w) => w.companyId))];
+      companies = [...new Set(Object.values(MARKETS).map((m) => warehouses[m.warehouse].companyId))];
     } catch (err) {
       down = (err as Error).message;
     }
@@ -374,7 +441,7 @@ Deno.serve(async (req) => {
     for (const m of markets) {
       if (down || !odoo) { reports[m] = failed(m, down ?? "Odoo is not reachable."); continue; }
       try {
-        reports[m] = await pullMarket(m, odoo, warehouses[MARKETS[m].warehouse], companies, skus, supabase, dryRun);
+        reports[m] = await pullMarket(m, odoo, warehouses[MARKETS[m].warehouse], warehouses[MARKETS[m].fba] ?? null, companies, skus, supabase, dryRun);
       } catch (err) {
         reports[m] = failed(m, (err as Error).message);
       }
