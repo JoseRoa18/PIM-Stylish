@@ -897,7 +897,7 @@ async function restJson(ctx, path) {
 // counts a value written Wayfair's way as a difference. So every failing
 // check goes back with what it looked at and the value it found there.
 const HEALTH_HOW_TO_READ =
-  "Each failing check says what it looked at. looks_at \"pim\": the PIM's own field is empty or short — it says nothing about the store's page, which may already show it. \"store\": what the store showed when the PIM last read it (store_read_at). \"store_vs_pim\": the store shows one value and the PIM holds another — a difference, often only the marketplace's own wording or format, not something missing. \"link\": the PIM has no link or offer for the product on that store; with switched_off the team turned that store off for this product, so it is expected. `found` is what the check read. Report each one as that, with its value — never as \"missing on the store\" unless looks_at is \"store\". Wayfair's \"Spec Attributes in Sync\" keeps only the names of the attributes that differ, not the two values: Wayfair may hold the same fact in its own wording, or a value the team set there on purpose, so the list is not a list of errors. The two values are side by side on the product page › Marketplaces › the Wayfair card › \"Review push…\" (editors), which shows Wayfair's current value next to the PIM's and sends nothing until the person confirms. Sinks Direct Canada is scored on the copy of its page the PIM last pulled (store_read_at), which can be weeks old. Amazon, Home Depot, Rona, Lowe's, Menards and BB&B / Overstock are NOT connected to the PIM (connected: false): nothing of a listing's content there (title, description, photos, attributes) is ever read, so say nothing about it. Their checks are of three kinds, named in `where`: \"Listing\" = whether the PIM holds the product's id there or a working link to its page (looks_at \"link\": no id and no link is not proof that the marketplace does not list it); \"Store page\" = what the product's page on the store showed when it was last read (store_read_at) — it opens, it shows this product, it is in stock, its price against the expected one; \"PIM data\" = the PIM's own fields, which say nothing about the store.";
+  "Each failing check says what it looked at. looks_at \"pim\": the PIM's own field is empty or short — it says nothing about the store's page, which may already show it. \"store\": what the store showed when the PIM last read it (store_read_at). \"store_vs_pim\": the store shows one value and the PIM holds another — a difference, often only the marketplace's own wording or format, not something missing. \"link\": the PIM has no link or offer for the product on that store; with switched_off the team turned that store off for this product, so it is expected. switched_off_not_scored_on lists the marketplaces — only Best Buy, Walmart Canada, Walmart USA and Menards follow this rule — where the team switched this product off and it is not listed: it is not scored there at all, no listing is expected, and it is neither missing nor something to fix. `found` is what the check read. Report each one as that, with its value — never as \"missing on the store\" unless looks_at is \"store\". Wayfair's \"Spec Attributes in Sync\" keeps only the names of the attributes that differ, not the two values: Wayfair may hold the same fact in its own wording, or a value the team set there on purpose, so the list is not a list of errors. The two values are side by side on the product page › Marketplaces › the Wayfair card › \"Review push…\" (editors), which shows Wayfair's current value next to the PIM's and sends nothing until the person confirms. Sinks Direct Canada is scored on the copy of its page the PIM last pulled (store_read_at), which can be weeks old. Amazon, Home Depot, Rona, Lowe's, Menards and BB&B / Overstock are NOT connected to the PIM (connected: false): nothing of a listing's content there (title, description, photos, attributes) is ever read, so say nothing about it. Their checks are of three kinds, named in `where`: \"Listing\" = whether the PIM holds the product's id there or a working link to its page (looks_at \"link\": no id and no link is not proof that the marketplace does not list it); \"Store page\" = what the product's page on the store showed when it was last read (store_read_at) — it opens, it shows this product, it is in stock, its price against the expected one; \"PIM data\" = the PIM's own fields, which say nothing about the store.";
 
 // The product's "Excluded marketplaces" switch of each scored store (the Wix
 // stores have none: they carry every product of their brand).
@@ -1048,10 +1048,15 @@ async function listingHealth(ctx, input) {
   });
   const stores = [];
   const notSold = [];
+  const notScoredOff = [];
   for (const [key, data] of Object.entries(perMarketplaceData)) {
     const scored = data.products[0];
     if (!scored) {
-      notSold.push(MARKETPLACES[key].label); // the store does not carry this brand
+      // Switched off for the marketplace and not listed there: left out of its
+      // score (the rule for the excluded products). Else the store does not
+      // carry this brand.
+      if (data.switchedOff?.includes(sku)) notScoredOff.push(MARKETPLACES[key].label);
+      else notSold.push(MARKETPLACES[key].label);
       continue;
     }
     const def = MARKETPLACES[key];
@@ -1099,6 +1104,7 @@ async function listingHealth(ctx, input) {
     },
     stores,
     ...(notSold.length ? { not_sold_on: notSold } : {}),
+    ...(notScoredOff.length ? { switched_off_not_scored_on: notScoredOff } : {}),
   };
 }
 

@@ -29,6 +29,13 @@ export const MARKETPLACES = [
 
 export const marketplaceLabel = (key) => MARKETPLACES.find((m) => m.key === key)?.label ?? key;
 
+// The price floor (user, 2026-11-30): a product whose MAP is under 49 in the
+// marketplace's own currency is switched off for Best Buy Canada and Walmart
+// Canada (CAD), Walmart USA and Menards (USD). The database keeps the switch
+// (products_price_floor_exclusions), so `isExcluded` below already says it;
+// `belowPriceFloor(product, key)` says WHY, for the screens.
+export { PRICE_FLOOR, PRICE_FLOOR_KEYS, priceFloorGroup, belowPriceFloor } from '../../../../supabase/functions/_shared/priceFloor.js';
+
 /** The exclusion key of a Wix site ('sinksdirect_ca' → 'wix_sinksdirect_ca'). */
 export const wixExclusionKey = (site) => `wix_${site}`;
 

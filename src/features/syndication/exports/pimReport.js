@@ -83,7 +83,7 @@ const REPORT_SECTIONS = [
 const SHOWN_COLUMNS = new Set(['sku', 'brand', 'category', 'attributes', 'workflow_status', 'family_number', 'created_at', 'updated_at',
   'wix_product_id', 'wix_synced_at', 'wayfair_synced_at', 'visible_online', 'visible_pos', 'on_sale', 'sale_price_cad', 'pre_order', 'ribbon',
   'spec_sheet_needs_update', 'installation_sheet_needs_update', 'notes', 'wayfair_item_group_id', 'wayfair_usa_item_group_id',
-  'channel_exclusions', 'wix_raw', 'additional_info_sections', 'wix_collection_ids']);
+  'channel_exclusions', 'price_floor_exclusions', 'wix_raw', 'additional_info_sections', 'wix_collection_ids']);
 const filled = (v) => v != null && v !== '' && !(Array.isArray(v) && !v.length);
 
 // A read-only column must not be read by the import as one of its fields: an

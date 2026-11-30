@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom';
 import { TrendingUp, CheckCircle2, XCircle, Clock } from 'lucide-react';
 import { SCORE_BADGE_STYLES } from '@/lib/scoreBadgeStyles';
 import { categorizeScore, SCORE_CATEGORIES } from '../lib/listingHealth';
@@ -18,7 +19,10 @@ const CATEGORY_VIZ = {
   critical: { stroke: 'stroke-error', dot: 'bg-error' },
 };
 
-export default function ListingHealthOverview({ stats, productCount, marketplaceLabel }) {
+// `switchedOff`: how many products the score leaves out because they are
+// switched off for this marketplace and not listed there (the rule for the
+// excluded products); `switchedOffTo` opens their list in Coverage.
+export default function ListingHealthOverview({ stats, productCount, marketplaceLabel, switchedOff = 0, switchedOffTo = null }) {
   if (!stats) return null;
 
   const overallCat = categorizeScore(stats.avgScore);
@@ -42,6 +46,15 @@ export default function ListingHealthOverview({ stats, productCount, marketplace
           <h2 className="text-title-lg text-on-surface">{label} Listing Health</h2>
           <p className="text-body-sm text-on-surface-variant mt-1">
             How ready your {productCount} {productCount === 1 ? 'product is' : 'products are'} for {label}.
+            {switchedOff > 0 && (
+              <>
+                {' '}
+                {switchedOffTo
+                  ? <Link to={switchedOffTo} className="text-on-surface underline underline-offset-2 hover:text-primary">{switchedOff} switched off for {label}</Link>
+                  : <>{switchedOff} switched off for {label}</>}
+                {' '}and not listed there {switchedOff === 1 ? 'is' : 'are'} left out.
+              </>
+            )}
           </p>
         </div>
         <CategoryBadge category={overallCat} large />

@@ -221,7 +221,9 @@ function logImport(written, existingMap) {
     if (!r.exclusions) return null;
     const before = new Set(isNew ? [] : existingMap.get(r.sku)?.channel_exclusions ?? []);
     const on = Object.keys(r.exclusions).filter((k) => r.exclusions[k] && !before.has(k)).sort();
-    const off = Object.keys(r.exclusions).filter((k) => !r.exclusions[k] && before.has(k)).sort();
+    // (a No on a marketplace the price floor keeps off switched nothing back on)
+    const after = new Set(exclusionsAfter(r, isNew ? null : existingMap.get(r.sku)));
+    const off = Object.keys(r.exclusions).filter((k) => !r.exclusions[k] && before.has(k) && !after.has(k)).sort();
     return on.length || off.length ? { sku: r.sku, excluded: on, back_on: off } : null;
   }).filter(Boolean);
   const parts = [`${created} created`, `${updated} updated`];

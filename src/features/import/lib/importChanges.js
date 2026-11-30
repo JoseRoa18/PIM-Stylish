@@ -1,4 +1,5 @@
 import { FIELD_DEFS, EXCLUSION_DEFS } from './importSchema';
+import { belowPriceFloor } from '@/features/syndication/lib/marketplaces';
 
 // What an import row would CHANGE on a product the PIM already has (user,
 // 2026-11-11: a report must be importable and "que actualice aquellos datos
@@ -80,16 +81,23 @@ const EXCLUSION_LABEL = new Map(EXCLUSION_DEFS.map((d) => [d.target.exclusion, d
  * (products.channel_exclusions): what it has today — nothing, for a new
  * product — with the row's "Excluded: <marketplace>" cells on top: Yes adds
  * the marketplace, No takes it off, a marketplace the row does not name stays
- * as it is.
+ * as it is. A No never switches on a marketplace the price floor keeps off
+ * (heldByPrice): the database would put it back.
  */
 export function exclusionsAfter(row, product = null) {
   const keys = new Set(product?.channel_exclusions ?? []);
   for (const [key, off] of Object.entries(row.exclusions ?? {})) {
     if (off) keys.add(key);
-    else keys.delete(key);
+    else if (!heldByPrice(row, product, key)) keys.delete(key);
   }
   return [...keys].sort();
 }
+
+// The price floor (2026-11-30): a product whose MAP is under 49 in the
+// marketplace's currency is switched off for Best Buy Canada, Walmart Canada,
+// Walmart USA and Menards, and the database keeps it so. Judged on the prices
+// the row leaves: the product's, with the row's own on top.
+const heldByPrice = (row, product, key) => belowPriceFloor({ ...(product ?? {}), ...(row.columns ?? {}) }, key);
 const isGroup = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
 
 /**
@@ -126,6 +134,8 @@ export function rowChanges(row, product) {
   const off = new Set(product?.channel_exclusions ?? []);
   for (const [key, want] of Object.entries(row.exclusions ?? {})) {
     if (off.has(key) === want) continue;
+    // a No on a marketplace the price floor keeps off changes nothing
+    if (!want && heldByPrice(row, product, key)) continue;
     out.push({ key: `excl:${key}`, label: EXCLUSION_LABEL.get(key) ?? `Excluded: ${key}`, from: shown(off.has(key)), to: shown(want) });
   }
   return out;

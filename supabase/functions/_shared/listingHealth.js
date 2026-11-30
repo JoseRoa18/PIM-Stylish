@@ -651,6 +651,22 @@ export const HEALTH_GROUPS = [
 /** Every scored marketplace in the screens' order: the Wix stores, then the marketplaces. */
 export const HEALTH_ORDER = HEALTH_GROUPS.flatMap((g) => g.items.map((i) => i.key));
 
+// The rule for the excluded products (user, 2026-11-30: "Regla para los
+// excluidos para Best Buy, Walmart Canada. Para USA es Walmart y Menards" —
+// asked: "No cuenta como faltante", "Solo en esos cuatro"). A product switched
+// off for one of these marketplaces (the product's Excluded marketplaces
+// switch, products.channel_exclusions — here the switch's key is the
+// marketplace's own) and NOT listed there is not scored there: nothing is sent
+// to that marketplace for it, so its missing listing is the plan, not a gap.
+// One that IS listed there although it is switched off is still scored — its
+// listing is live. On every other marketplace a switched-off product keeps
+// counting as not listed.
+export const SWITCHED_OFF_LEFT_OUT = ['bestbuy', 'walmart_ca', 'walmart_us', 'menards'];
+export const leavesOutSwitchedOff = (marketplace) => SWITCHED_OFF_LEFT_OUT.includes(marketplace);
+/** Is the product switched off for a marketplace that leaves such products out of its score? */
+export const isSwitchedOffFor = (product, marketplace) =>
+  leavesOutSwitchedOff(marketplace) && Array.isArray(product?.channel_exclusions) && product.channel_exclusions.includes(marketplace);
+
 // ===================== Scoring API =====================
 
 export function scoreProduct(product, media, marketplace = 'wix') {
@@ -807,6 +823,9 @@ export function extractWixData(wixRaw) {
  *                  read from their store pages. One without its map is NOT
  *                  scored at all — no row, no average: a score made of the
  *                  PIM's fields alone would read as a look at the store.
+ * @returns {{ enriched, perMarketplaceData }} per marketplace: { products (the
+ *                  scored rows), stats, cachedCount, linkedCount, switchedOff
+ *                  (SKUs left out as switched off — SWITCHED_OFF_LEFT_OUT) }
  */
 export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap = null, bestbuyMap = null, walmartMaps = { walmart_us: null, walmart_ca: null }, wixSiteMaps = {}, pageMaps = null } = {}) {
   // Enrich each product once with parsed Wix data + base fields
@@ -843,7 +862,7 @@ export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap 
       : excludedBrands.length
         ? enriched.filter((e) => !excludedBrands.some((b) => (e.brand ?? '').toLowerCase().includes(b)))
         : enriched;
-    const scores = inScope.map((e) => {
+    const rows = inScope.map((e) => {
       let product;
       let media;
       const auditMap = def.dataSource === 'wayfair' ? wayfairMap : def.dataSource === 'wayfair_usa' ? wayfairUsaMap : null;
@@ -933,6 +952,15 @@ export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap 
         result,
       };
     });
+    // The rule for the excluded products (SWITCHED_OFF_LEFT_OUT): switched off
+    // for this marketplace and not listed there = not scored here. `source`
+    // already says whether the PIM sees the product listed.
+    const off = leavesOutSwitchedOff(mkt)
+      ? new Set(inScope.filter((e) => isSwitchedOffFor(e.raw, mkt)).map((e) => e.sku))
+      : null;
+    const switchedOff = off?.size ? rows.filter((s) => s.source === 'not_linked' && off.has(s.sku)).map((s) => s.sku) : [];
+    const leftOut = new Set(switchedOff);
+    const scores = leftOut.size ? rows.filter((s) => !leftOut.has(s.sku)) : rows;
     const stats = aggregateStats(scores);
     const cachedCount = scores.filter((s) => s.has_wix_cache).length;
     const linkedCount =
@@ -945,7 +973,8 @@ export function buildListingHealthData(list, { wayfairMap = null, wayfairUsaMap 
           : def.dataSource === 'page'
             ? scores.filter((s) => s.source === 'page').length
             : scores.filter((s) => s.wix_product_id).length;
-    perMarketplaceData[mkt] = { products: scores, stats, cachedCount, linkedCount };
+    // `switchedOff`: the SKUs the rule above left out (not in `products`).
+    perMarketplaceData[mkt] = { products: scores, stats, cachedCount, linkedCount, switchedOff };
   }
 
   return { enriched, perMarketplaceData };
@@ -999,7 +1028,8 @@ export function marketplaceChecks(marketplace) {
  *                           listings scored, linked, the average, the score
  *                           bands, how many are at 100% (`complete`), how many
  *                           checks fail in all (`issues`) and per check
- *                           (`by_check`);
+ *                           (`by_check`), and how many products were left out
+ *                           as switched off (`switched_off`, since 2026-11-30);
  *   scope 'channel_detail'  each listing's score and the listings failing each
  *                           check, read only for the days being compared (the
  *                           history is never loaded whole: ~10 KB a row).
@@ -1035,6 +1065,7 @@ export function channelSnapshotRows(perMarketplaceData, date) {
         complete,
         issues,
         by_check: byCheck,
+        switched_off: data.switchedOff?.length ?? 0,
       },
     });
     rows.push({ snapshot_date: date, scope: 'channel_detail', key: mkt, metrics: { scores, missing_skus: missingSkus } });

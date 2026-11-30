@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Ban } from 'lucide-react';
-import { MARKETPLACES, ALWAYS_ON_KEYS } from '../lib/marketplaces';
+import { MARKETPLACES, ALWAYS_ON_KEYS, PRICE_FLOOR, belowPriceFloor, priceFloorGroup } from '../lib/marketplaces';
 import { wixSiteSells } from '../lib/wixSites';
 import { updateProduct } from '@/features/products/api/products';
 import { useAuth } from '@/features/auth/AuthContext';
@@ -12,18 +12,27 @@ export default function ChannelExclusionsCard({ product, onUpdate }) {
   const { canEdit } = useAuth();
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
-  const excluded = new Set((product.channel_exclusions ?? []).filter((k) => !ALWAYS_ON_KEYS.has(k)));
+  // The price floor (2026-11-30): a MAP under 49 switches the product off for
+  // Best Buy and Walmart Canada (CAD), Walmart USA and Menards (USD). The
+  // database keeps those in the list; they show as excluded here whatever the
+  // list held when the page loaded, and have no switch.
+  const byPrice = (key) => belowPriceFloor(product, key);
+  const stored = (product.channel_exclusions ?? []).filter((k) => !ALWAYS_ON_KEYS.has(k));
+  const excluded = new Set([...stored, ...MARKETPLACES.filter((m) => byPrice(m.key)).map((m) => m.key)]);
 
   async function toggle(key) {
-    const next = new Set(excluded);
+    // From the stored list: what the price floor adds is the database's to write.
+    const next = new Set(stored);
     if (next.has(key)) next.delete(key); else next.add(key);
     setBusy(key);
     setError(null);
     try {
       const keys = [...next].sort();
-      await updateProduct(product.sku, { channel_exclusions: keys });
+      // The database has the last word on the list (the price floor), so the
+      // saved row's own list is what the tab takes.
+      const saved = await updateProduct(product.sku, { channel_exclusions: keys });
       // The tab merges patches into the in-memory product (no refetch).
-      onUpdate?.({ channel_exclusions: keys });
+      onUpdate?.({ channel_exclusions: saved?.channel_exclusions ?? keys });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -72,6 +81,14 @@ export default function ChannelExclusionsCard({ product, onUpdate }) {
                       // their brands (rule 2026-10-05).
                       <span title={`Every ${product.brand ?? ''} product is on ${c.label}`} className="px-2.5 py-0.5 rounded-full bg-success-container text-on-success-container text-label-sm font-medium whitespace-nowrap flex-shrink-0">
                         Always on
+                      </span>
+                    ) : byPrice(c.key) ? (
+                      // The price floor: no switch while the MAP is under 49.
+                      <span
+                        title={`Its MAP ${priceFloorGroup(c.key).currency} is under ${PRICE_FLOOR}, so it is excluded from ${c.label}. It comes back by itself when the MAP is ${PRICE_FLOOR} or more.`}
+                        className="px-2.5 py-0.5 rounded-full bg-error-container text-on-error-container text-label-sm font-medium whitespace-nowrap flex-shrink-0"
+                      >
+                        Excluded · MAP under ${PRICE_FLOOR}
                       </span>
                     ) : (
                     <button

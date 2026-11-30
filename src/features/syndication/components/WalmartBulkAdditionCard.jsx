@@ -7,6 +7,7 @@ import { useConfirm } from '@/components/ui/ConfirmProvider';
 import Pagination from '@/components/ui/Pagination';
 import { CATEGORY_OPTIONS } from '@/features/products/lib/categories';
 import { latestSnapshot } from '../lib/channels';
+import { PRICE_FLOOR, belowPriceFloor } from '../lib/marketplaces';
 import { previewWalmartItems, submitWalmartItems, walmartFeedStatus } from '../api/walmartAdd';
 import { refreshWalmartItems } from '../api/walmartSync';
 import { startTask } from '@/lib/taskProgress';
@@ -130,8 +131,11 @@ export default function WalmartBulkAdditionCard() {
     return () => { active = false; };
   }, []);
 
+  // The price floor (2026-11-30): a product whose MAP USD is under 49 is
+  // excluded from Walmart USA, so it is never offered for a lot.
+  const underFloor = useMemo(() => (products ?? []).filter((p) => !onWalmart.has(p.sku) && belowPriceFloor(p, 'walmart_us')).length, [products, onWalmart]);
   const candidates = useMemo(() => (products ?? [])
-    .filter((p) => !onWalmart.has(p.sku))
+    .filter((p) => !onWalmart.has(p.sku) && !belowPriceFloor(p, 'walmart_us'))
     .sort((a, b) => (b.stock ?? -1) - (a.stock ?? -1) || a.sku.localeCompare(b.sku)), [products, onWalmart]);
   const categories = useMemo(() => [...new Set(candidates.map((p) => p.category))].sort((a, b) => (CATEGORY.get(a) ?? a).localeCompare(CATEGORY.get(b) ?? b)), [candidates]);
   // A product sent and accepted (or still processing) leaves the list until
@@ -332,7 +336,10 @@ export default function WalmartBulkAdditionCard() {
               Hide the {sentCount} already sent
             </label>
           )}
-          <span className="text-body-sm text-on-surface-variant">{shown.length} shown · {candidates.length} not on Walmart USA</span>
+          <span className="text-body-sm text-on-surface-variant">
+            {shown.length} shown · {candidates.length} not on Walmart USA
+            {underFloor > 0 && <> · {underFloor} with a MAP under ${PRICE_FLOOR} left out (excluded from Walmart USA)</>}
+          </span>
         </div>
 
         {canEdit && (

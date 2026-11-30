@@ -529,6 +529,8 @@ export default function ListingHealth() {
             stats={stats}
             productCount={products.length}
             marketplaceLabel={mktDef.label}
+            switchedOff={mktData.switchedOff?.length ?? 0}
+            switchedOffTo={{ search: `?tab=${COVERAGE_TAB}&mk=${marketplace}&status=off` }}
           />
           <ListingHealthActions stats={stats} products={products} marketplaceLabel={mktDef.label} />
 

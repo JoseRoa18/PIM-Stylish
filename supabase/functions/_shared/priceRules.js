@@ -15,6 +15,8 @@
 // Lives in supabase/functions/_shared so the `assistant` edge function and the
 // app run the same code; src/features/products/lib/priceRules.js re-exports it.
 
+import { PRICE_FLOOR, PRICE_FLOOR_GROUPS, groupBelowFloor } from './priceFloor.js';
+
 const LEVELS = [['', 'Blue'], ['_orange', 'Orange'], ['_purple', 'Purple']];
 
 // One block per price table of the product's Pricing tab. `map(suffix)` and a
@@ -116,10 +118,16 @@ export function priceProblems(values, changed = null) {
 /**
  * Things worth a look that do not stop a save: a promotion level that lowers
  * nothing, the Purple MAP above the Orange one, a MAP above the MSRP, a level
- * more than 40 % under the regular price.
+ * more than 40 % under the regular price — and a regular MAP under the price
+ * floor, which switches the product off for that country's marketplaces
+ * (priceFloor.js). That note names no amount, so it reads as new only when a
+ * price change takes the product under the floor.
  */
 export function priceNotes(values) {
   const notes = [];
+  for (const g of PRICE_FLOOR_GROUPS) {
+    if (groupBelowFloor(values, g)) notes.push(`${LABELS[g.field]} is under ${PRICE_FLOOR}: the product is switched off for ${g.labels.join(' and ')}.`);
+  }
   for (const g of GROUPS) {
     const blueKey = g.map('');
     const blue = num(values?.[blueKey]);

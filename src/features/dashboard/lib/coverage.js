@@ -11,7 +11,8 @@
 // How the PIM knows:
 //   - a marketplace it is connected to (the five Wix stores, Wayfair, Best
 //     Buy, Walmart) = what Listing Health reads from the store itself — the
-//     product's row of that channel in computeListingHealth();
+//     product's row of that channel in computeListingHealth(), or the
+//     channel's list of products left out as switched off (not listed);
 //   - any other (Amazon, Home Depot, Rona, Lowe's, Menards, BB&B / Overstock)
 //     = its id in the PIM (Aliases, the Amazon seller SKUs) or a Where to Buy
 //     link to its page there that is not Broken. A product whose only sign is
@@ -177,10 +178,15 @@ export function buildCoverage({ products = [], byMarketplace = {}, evidence = {}
     problemsOf.get(k).push(p);
   }
   const health = new Map();
+  // The products a channel's score leaves out because they are switched off
+  // for it and not listed there (Listing Health's rule for the excluded
+  // products): they have no row in its run, and they are not listed.
+  const leftOut = new Map();
   for (const col of COVERAGE_COLUMNS) {
     if (!col.health || health.has(col.health)) continue;
     const data = byMarketplace[col.health];
     health.set(col.health, data ? new Map((data.products ?? []).map((r) => [r.sku, r])) : null);
+    leftOut.set(col.health, new Set(data?.switchedOff ?? []));
   }
 
   let archived = 0;
@@ -225,7 +231,9 @@ export function buildCoverage({ products = [], byMarketplace = {}, evidence = {}
       let by; // what says it is listed: the store, its id or its page link
       if (col.connected) {
         const data = byMarketplace[col.health];
-        const store = fromStore(col, raw, health.get(col.health)?.get(raw.sku) ?? null, Boolean(data));
+        const store = leftOut.get(col.health)?.has(raw.sku)
+          ? { listed: false }
+          : fromStore(col, raw, health.get(col.health)?.get(raw.sku) ?? null, Boolean(data));
         isListed = store.listed;
         note = store.note ?? null;
         by = isListed ? 'store' : null;
