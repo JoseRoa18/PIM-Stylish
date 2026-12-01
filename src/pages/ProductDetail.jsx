@@ -2281,8 +2281,13 @@ function ExportTemplatesCard({ product, media }) {
         if (res.media.files) done = `Downloaded + ${res.media.files} product file${res.media.files === 1 ? '' : 's'}`;
         if (res.offList.length || res.forecast?.odooError || res.media.failed.length) setError(describeLowesExport(res));
       } else if (/bb&b|bbb|overstock/i.test(marketplace)) {
-        const { generateBBBFromTemplate } = await import('@/features/syndication/exports/bbbExport');
-        await generateBBBFromTemplate(set[0].storage_path, product, media, { task });
+        // One file for both sites: Beyond's product export. On Beyond already → its row is updated; else it is added.
+        const { generateBeyondExport, beyondTemplate } = await import('@/features/syndication/exports/bbbExport');
+        const res = await generateBeyondExport(beyondTemplate(set), [{ product, media }], { task });
+        done = res.report.updated.length ? 'Downloaded · updated in the file' : 'Downloaded · added as a new listing';
+        // After its first sentence the message is what a person should look at.
+        const toLookAt = res.message.replace(/^[^.]*\.\s*/, '');
+        if (toLookAt) setError(`Downloaded. ${toLookAt}`);
       } else {
         throw new Error(
           `${marketplace} templates are uploaded but the export mapping isn't built yet — Wayfair, Amazon, BB&B and Menards are supported so far.`

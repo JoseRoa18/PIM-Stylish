@@ -552,63 +552,39 @@ export default function BulkActionsBar({ selectedSkus, products, filteredCount =
     }
   }
 
-  // BB&B's First Cost files are one per Beyond category (Kitchen Sinks, Bar
-  // Sinks, Bathroom Faucets, Soap Dispensers…) — resolve each product to ITS
-  // template, fill each, one ZIP. Products without a template are reported,
-  // never block the rest.
+  // Bed Bath & Beyond / Overstock: ONE file, Beyond's own product export
+  // (user, 2026-12-01). A selected product that is on Beyond is updated in it,
+  // one that is not is added — the exporter says which, product by product.
   async function handleExportBBB(templates, marketplace, task) {
     begin('export');
     try {
-      const groups = new Map(); // template id → { template, productList }
-      const skippedSkus = [];
-      const excludedSkus = [];
       const exclusionKey = templateMarketplaceKey(marketplace);
-      // Products and their media for every selected product that has a
-      // template, in a few batched queries (was two round trips per product).
-      const withTemplate = [];
-      for (const p of selectedProducts) {
-        const tpl = templateForProduct(templates, p);
-        if (tpl) withTemplate.push({ sku: p.sku, tpl });
-        else skippedSkus.push(p.sku);
-      }
-      // The exporter, the products and their media load together (20%).
-      const loading = task.part(0, 0.2);
-      loading.step(`Loading ${noun(withTemplate.length)} and their media…`);
+      const loading = task.part(0, 0.15);
+      loading.step(`Loading ${noun(selectedSkus.size)} and their media…`);
       let reads = 0;
       const settle = (p) => p.then((v) => { reads += 1; loading.count(reads, 3); return v; });
-      const [{ generateBBBSet }, loaded, mediaBySku] = await Promise.all([
+      const [{ generateBeyondExport, beyondTemplate }, loaded, mediaBySku] = await Promise.all([
         settle(loadExports.bbb()),
-        settle(getProducts(withTemplate.map((w) => w.sku))),
-        settle(listMediaFor(withTemplate.map((w) => w.sku))),
+        settle(getProducts([...selectedSkus])),
+        settle(listMediaFor([...selectedSkus])),
       ]);
-      const productBySku = new Map(loaded.map((p) => [p.sku, p]));
-      for (const { sku, tpl } of withTemplate) {
-        const product = productBySku.get(sku);
-        // Marketplace exclusion (rule 2026-09-22): switched-off products stay out of the files.
-        if (product && exclusionKey && isExcluded(product, exclusionKey)) {
-          excludedSkus.push(sku);
-        } else if (product) {
-          const g = groups.get(tpl.id) ?? { template: tpl, productList: [] };
-          g.productList.push({ product, media: mediaBySku.get(sku) ?? [] });
-          groups.set(tpl.id, g);
-        }
+      const template = beyondTemplate(templates);
+      if (!template) {
+        throw new Error("Beyond's product file is not in Templates: upload the Product Export downloaded from the portal under BB&B / Overstock US, with no category.");
       }
-      if (groups.size === 0) {
-        if (excludedSkus.length && !skippedSkus.length) throw new Error(`Every selected product is excluded from ${marketplace}: ${excludedSkus.join(', ')}.`);
-        throw new Error(
-          `No BB&B / Overstock template matches the selected products (${skippedSkus.slice(0, 6).join(', ')}${skippedSkus.length > 6 ? '…' : ''}). Upload the category's First Cost file in /templates.`
-        );
-      }
+      // Marketplace exclusion (rule 2026-09-22): switched-off products stay out of the file.
+      const excludedSkus = loaded.filter((p) => exclusionKey && isExcluded(p, exclusionKey)).map((p) => p.sku);
+      const productList = loaded
+        .filter((p) => !excludedSkus.includes(p.sku))
+        .map((product) => ({ product, media: mediaBySku.get(product.sku) ?? [] }));
+      if (!productList.length) throw new Error(`Every selected product is excluded from ${marketplace}: ${excludedSkus.join(', ')}.`);
 
-      const res = await generateBBBSet([...groups.values()], { task: task.part(0.2, 1) });
-      if (res?.reports) setReadiness(res.reports);
-      task.finish(`Downloaded · ${res.files} file${res.files === 1 ? '' : 's'}, ${noun(res.count)}`);
-
+      const res = await generateBeyondExport(template, productList, { task: task.part(0.15, 1) });
+      if (res.reports?.length) setReadiness(res.reports);
+      task.finish(`Downloaded · ${noun(res.count)}`);
       setResult({
-        type: skippedSkus.length ? 'error' : 'success',
-        message: `Exported ${res.count} product${res.count === 1 ? '' : 's'} to ${res.files} BB&B file${res.files === 1 ? '' : 's'}${res.files > 1 ? ' (one ZIP)' : ''}.` +
-          (skippedSkus.length ? ` ⚠ No template for: ${skippedSkus.slice(0, 8).join(', ')}${skippedSkus.length > 8 ? '…' : ''}.` : '') +
-          (excludedSkus.length ? ` Excluded from ${marketplace}, left out: ${excludedSkus.join(', ')}.` : ''),
+        type: res.report.skipped.length ? 'error' : 'success',
+        message: `${res.message}${excludedSkus.length ? ` Excluded from ${marketplace}, left out: ${excludedSkus.join(', ')}.` : ''}`,
       });
     } catch (err) {
       task.fail(err);
