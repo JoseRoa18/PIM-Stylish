@@ -16,6 +16,7 @@ import {
   DollarSign,
   Target,
   MessageCircle,
+  LayoutGrid,
 } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { useAuth } from '@/features/auth/AuthContext';
@@ -39,6 +40,11 @@ const NAV_ITEMS = [
   // Everyone: their own password is there (Security). The PIM's rules inside it are for admins.
   { to: '/settings', icon: Settings, label: 'Settings', prefetch: 'settings' },
 ];
+
+// The company's apps are listed on the Stylish Hub (user, 2026-12-01: "colócale
+// el botón en PIM hacia Stylish Hub"): the same button, in the same place, as
+// the Product Label Generator has.
+const HUB_URL = 'https://stylish-hub.vercel.app/';
 
 export default function Sidebar({ open = false, onClose }) {
   const navigate = useNavigate();
@@ -148,9 +154,11 @@ export default function Sidebar({ open = false, onClose }) {
         ))}
       </nav>
 
-      {/* Footer: primary CTA (hidden for read-only viewers) */}
-      {canEdit && (
-        <div className="p-4">
+      {/* Footer: the primary CTA (hidden for read-only viewers), then the way
+          back to the Stylish Hub, for everyone. A real link: the browser's own
+          menu and Ctrl / Cmd + click open it in another tab. */}
+      <div className="p-4 space-y-2">
+        {canEdit && (
           <button
             type="button"
             onClick={() => {
@@ -162,8 +170,15 @@ export default function Sidebar({ open = false, onClose }) {
             <Plus className="w-4 h-4" />
             New Product
           </button>
-        </div>
-      )}
+        )}
+        <a
+          href={HUB_URL}
+          className="w-full py-2 px-4 rounded-lg border border-outline-variant text-on-surface flex items-center justify-center gap-2 hover:bg-surface-container-high transition-colors text-label-md"
+        >
+          <LayoutGrid className="w-4 h-4" />
+          Stylish Hub
+        </a>
+      </div>
       </aside>
     </>
   );
