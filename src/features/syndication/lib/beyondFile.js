@@ -144,7 +144,7 @@ export function readBeyondWorkbook(part) {
     const xml = unbom(part(entry.path));
     if (!xml) continue;
     const sheet = readSheet(entry, xml, { shared, styles, listOf });
-    if (sheet) sheets.push(sheet);
+    if (sheet) sheets.push({ ...sheet, styles });
   }
   if (!sheets.length) throw new Error('No category sheet found: this is not Beyond\'s product file (a sheet per category with "Supplier SKU" among its headers).');
   return { sheets, styles, hasListingIds: sheets.some((s) => s.byHeader.has('Overstock SKU')) };
@@ -288,7 +288,8 @@ function followRow(cell, from, to) {
  *
  * @param {Array<{ from: object|null, set: Map<string, string|number> }>} out
  */
-export function writeBeyondSheet(sheet, styles, out) {
+export function writeBeyondSheet(sheet, out) {
+  const { styles } = sheet;
   const start = sheet.headerRow + 1;
   const parts = [sheet.xml.slice(0, sheet.headerEnd)];
   out.forEach((row, i) => parts.push(rowXml(sheet, styles, start + i, row.from, row.set)));

@@ -2281,10 +2281,11 @@ function ExportTemplatesCard({ product, media }) {
         if (res.media.files) done = `Downloaded + ${res.media.files} product file${res.media.files === 1 ? '' : 's'}`;
         if (res.offList.length || res.forecast?.odooError || res.media.failed.length) setError(describeLowesExport(res));
       } else if (/bb&b|bbb|overstock/i.test(marketplace)) {
-        // One file for both sites: Beyond's product export. On Beyond already → its row is updated; else it is added.
-        const { generateBeyondExport, beyondTemplate } = await import('@/features/syndication/exports/bbbExport');
-        const res = await generateBeyondExport(beyondTemplate(set), [{ product, media }], { task });
-        done = res.report.updated.length ? 'Downloaded · updated in the file' : 'Downloaded · added as a new listing';
+        // "Update listing" fills Beyond's Product Export, "New listing" its First Cost file — which also
+        // reads the export, so the exporter takes every file of the marketplace.
+        const { generateBeyondExport } = await import('@/features/syndication/exports/bbbExport');
+        const res = await generateBeyondExport(files, [{ product, media }], { purpose, task });
+        done = res.report.updated.length ? 'Downloaded · its listing updated' : res.report.options.length ? 'Downloaded · a new option of its listing' : 'Downloaded · a new listing';
         // After its first sentence the message is what a person should look at.
         const toLookAt = res.message.replace(/^[^.]*\.\s*/, '');
         if (toLookAt) setError(`Downloaded. ${toLookAt}`);

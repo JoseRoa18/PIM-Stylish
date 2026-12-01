@@ -385,6 +385,8 @@ export default function BulkActionsBar({ selectedSkus, products, filteredCount =
     const kept = loaded.filter((p) => !(exclusionKey && isExcluded(p, exclusionKey)));
     if (!kept.length) return 0;
     if (/lowe/i.test(marketplace)) return templates.length;
+    // Beyond: one file whatever is selected (several First Cost files only when the categories ask for them).
+    if (/bb&b|bbb|overstock/i.test(marketplace)) return 1;
     if (/menards/i.test(marketplace)) {
       const fillable = templates.filter((t) => !/recipient|reference\.xls/i.test(t.file_name));
       const cats = new Set(kept.map((p) => p.category));
@@ -399,8 +401,9 @@ export default function BulkActionsBar({ selectedSkus, products, filteredCount =
   function runMarketplaceExport(marketplace, templates, purpose = null, task = null) {
     setAsking(null);
     task ??= startTask(`${marketplace} export`, { detail: 'Loading products…' });
+    // Beyond's new listing also reads its Product Export (who is on Beyond already): it takes every file.
+    if (/bb&b|bbb|overstock/i.test(marketplace)) return handleExportBBB(templates, marketplace, task, purpose);
     if (purpose) templates = templates.filter((t) => templatePurpose(t) === purpose);
-    if (/bb&b|bbb|overstock/i.test(marketplace)) return handleExportBBB(templates, marketplace, task);
     if (/rona/i.test(marketplace) && templates.length && templates.every((t) => templatePurpose(t) === 'new_listing')) {
       // Rona's new listing is two files (user, 2026-11-19): which one, before anything downloads.
       const choices = ronaListingChoices(templates);
@@ -552,10 +555,11 @@ export default function BulkActionsBar({ selectedSkus, products, filteredCount =
     }
   }
 
-  // Bed Bath & Beyond / Overstock: ONE file, Beyond's own product export
-  // (user, 2026-12-01). A selected product that is on Beyond is updated in it,
-  // one that is not is added — the exporter says which, product by product.
-  async function handleExportBBB(templates, marketplace, task) {
+  // Bed Bath & Beyond / Overstock (user, 2026-12-01): "Update listing" fills
+  // Beyond's Product Export with the selected products that are on Beyond,
+  // "New listing" its First Cost files with the ones that are not — the
+  // exporter says, product by product, what it did and what it left out.
+  async function handleExportBBB(templates, marketplace, task, purpose = null) {
     begin('export');
     try {
       const exclusionKey = templateMarketplaceKey(marketplace);
@@ -563,15 +567,14 @@ export default function BulkActionsBar({ selectedSkus, products, filteredCount =
       loading.step(`Loading ${noun(selectedSkus.size)} and their media…`);
       let reads = 0;
       const settle = (p) => p.then((v) => { reads += 1; loading.count(reads, 3); return v; });
-      const [{ generateBeyondExport, beyondTemplate }, loaded, mediaBySku] = await Promise.all([
+      if (purpose && !['new_listing', 'update'].includes(purpose)) {
+        throw new Error(`That ${marketplace} file is filled from Pricing, on the promotion's own card.`);
+      }
+      const [{ generateBeyondExport }, loaded, mediaBySku] = await Promise.all([
         settle(loadExports.bbb()),
         settle(getProducts([...selectedSkus])),
         settle(listMediaFor([...selectedSkus])),
       ]);
-      const template = beyondTemplate(templates);
-      if (!template) {
-        throw new Error("Beyond's product file is not in Templates: upload the Product Export downloaded from the portal under BB&B / Overstock US, with no category.");
-      }
       // Marketplace exclusion (rule 2026-09-22): switched-off products stay out of the file.
       const excludedSkus = loaded.filter((p) => exclusionKey && isExcluded(p, exclusionKey)).map((p) => p.sku);
       const productList = loaded
@@ -579,9 +582,9 @@ export default function BulkActionsBar({ selectedSkus, products, filteredCount =
         .map((product) => ({ product, media: mediaBySku.get(product.sku) ?? [] }));
       if (!productList.length) throw new Error(`Every selected product is excluded from ${marketplace}: ${excludedSkus.join(', ')}.`);
 
-      const res = await generateBeyondExport(template, productList, { task: task.part(0.15, 1) });
+      const res = await generateBeyondExport(templates, productList, { purpose, task: task.part(0.15, 1) });
       if (res.reports?.length) setReadiness(res.reports);
-      task.finish(`Downloaded · ${noun(res.count)}`);
+      task.finish(`Downloaded · ${noun(res.count)}${res.files > 1 ? ` in ${res.files} files (one ZIP)` : ''}`);
       setResult({
         type: res.report.skipped.length ? 'error' : 'success',
         message: `${res.message}${excludedSkus.length ? ` Excluded from ${marketplace}, left out: ${excludedSkus.join(', ')}.` : ''}`,

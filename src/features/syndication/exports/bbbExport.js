@@ -1,13 +1,18 @@
-// Bed Bath & Beyond / Overstock — the listing file (user, 2026-12-01).
+// Bed Bath & Beyond / Overstock — the listing files (user, 2026-12-01).
 //
-// ONE file for both sites and for every category: Beyond's own "Product
-// Export" (every listing as it stands there), kept in Templates. An export of
-// any selection fills it:
-//   a product already on Beyond   its row is rewritten from the PIM;
-//   a product that is not         it is added as a new listing.
-// Only the products involved go out — a Beyond product always whole, in the
-// file's own order — so nothing else of the catalog is sent again. What each
-// product becomes is lib/beyondPlan.js, what is written lib/beyondRules.js,
+// Beyond is one portal for both sites and works with two files, each with ONE
+// job ("ese archivo era solo para actualizar"):
+//   Update listing   its "Product Export" — every listing as it stands there.
+//                    A selected product that is on Beyond has its row
+//                    rewritten from the PIM; only the listings involved go
+//                    out, a Beyond product always whole and in its order.
+//   New listing      its "First Cost" files — empty sheets, a file per group
+//                    of categories. A selected product that is not on Beyond
+//                    is written on its category's sheet. The Product Export
+//                    is read too: it says who is on Beyond already and where
+//                    each kind of product lives.
+// Both are kept in Templates (BB&B / Overstock US) under their purpose. What
+// each product becomes is lib/beyondPlan.js, what is written lib/beyondRules.js,
 // the workbook itself lib/beyondFile.js.
 
 import { supabase } from '@/lib/supabase';
@@ -19,11 +24,20 @@ import { planBeyondExport, describeBeyondExport } from '../lib/beyondPlan';
 /** The marketplace name the Aliases tab keeps Beyond's ids (Overstock SKU) under. */
 export const BEYOND_ALIAS_MARKETPLACE = 'BB&B / Overstock';
 
-/** Beyond's product file among a marketplace's templates: the general one (no category), the newest first. */
-export function beyondTemplate(templates) {
-  return [...(templates ?? [])]
-    .filter((t) => /\.xlsx$/i.test(t.file_name ?? '') && !(t.categories ?? []).length)
-    .sort((a, b) => String(b.uploaded_at ?? '').localeCompare(String(a.uploaded_at ?? '')))[0] ?? null;
+const purposeOf = (t) => t?.purpose ?? 'new_listing';
+const newestFirst = (list) => [...list].sort((a, b) => String(b.uploaded_at ?? '').localeCompare(String(a.uploaded_at ?? '')));
+
+/**
+ * Beyond's files among a marketplace's templates: the Product Export (the
+ * newest "Update listing" workbook) and the First Cost workbooks ("New
+ * listing"), the newest first.
+ */
+export function beyondTemplates(templates) {
+  const books = (templates ?? []).filter((t) => /\.xlsx$/i.test(t.file_name ?? ''));
+  return {
+    productExport: newestFirst(books.filter((t) => purposeOf(t) === 'update'))[0] ?? null,
+    firstCost: newestFirst(books.filter((t) => purposeOf(t) === 'new_listing')),
+  };
 }
 
 // Every row of a read: the API returns at most 1,000 a request.
@@ -37,7 +51,7 @@ async function allRows(build) {
   }
 }
 
-/** The whole catalog, light, and Beyond's ids: what tells which row of the file is which product. */
+/** The whole catalog, light, and Beyond's ids: what tells which listing is which product. */
 async function loadCatalog() {
   const [catalog, aliases] = await Promise.all([
     allRows(() => supabase.from('products')
@@ -48,26 +62,22 @@ async function loadCatalog() {
   return { catalog, aliases };
 }
 
-/**
- * Fills an opened workbook. Apart from the zip, everything is given: tests
- * run it on the real file with no network.
- *
- * @param {object} zip  JSZip of Beyond's file; its sheets are rewritten in place
- * @param {{ products: object[], mediaBySku: Map, catalog: object[], aliases: object[], withPrices?: boolean, task?: object }} o
- */
-export async function fillBeyondWorkbook(zip, { products, mediaBySku, catalog, aliases, withPrices = false, task = null }) {
+/** An opened workbook, read: `{ zip, workbook }`. */
+export async function openBeyondWorkbook(zip) {
   const names = Object.keys(zip.files).filter((n) => /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|styles\.xml|sharedStrings\.xml|worksheets\/sheet\d+\.xml)$/.test(n));
   const parts = {};
-  let read = 0;
-  await Promise.all(names.map(async (n) => { parts[n] = await zip.file(n).async('string'); read += 1; task?.count(read, names.length, 'Reading the file…'); }));
+  await Promise.all(names.map(async (n) => { parts[n] = await zip.file(n).async('string'); }));
+  return { zip, workbook: readBeyondWorkbook((p) => parts[p] ?? null) };
+}
 
-  if (task) await task.step('Finding each product in the file…');
-  const workbook = readBeyondWorkbook((p) => parts[p] ?? null);
-  const { out, report } = planBeyondExport(workbook, { products, mediaBySku, catalog, aliases, withPrices });
-
-  if (task) await task.step('Writing the rows…');
+/** Writes a plan's rows into an opened workbook: every category sheet takes its rows and no other listing. */
+export async function writeBeyondWorkbook({ zip, workbook }, out) {
   for (const sheet of workbook.sheets) {
-    zip.file(sheet.path, writeBeyondSheet(sheet, workbook.styles, out.get(sheet) ?? []));
+    const rows = out.get(sheet) ?? [];
+    // A sheet with no listing before and none now is left as the file has it.
+    if (!rows.length && !sheet.rows.length) continue;
+    zip.file(sheet.path, writeBeyondSheet(sheet, rows));
+    if (!sheet.rows.length) continue;
     // Beyond's notes on the old rows would sit on other listings now.
     const rels = zip.file(sheet.path.replace(/worksheets\/(sheet\d+\.xml)$/, 'worksheets/_rels/$1.rels'));
     if (!rels) continue;
@@ -80,7 +90,36 @@ export async function fillBeyondWorkbook(zip, { products, mediaBySku, catalog, a
   }
   // The description's counter is a formula: Excel works it out again on opening.
   await recalcOnOpen(zip);
-  return { report, workbook };
+}
+
+/**
+ * The export itself, on opened workbooks. Apart from the zips, everything is
+ * given: tests run it on the real files with no network.
+ *
+ * @param {object} o
+ * @param {'update'|'new'} o.mode
+ * @param {object|null} o.reference  JSZip of the Product Export (written in `update`, only read in `new`)
+ * @param {Array<{ name: string, zip: object }>} [o.targets]  `new`: the First Cost files, the newest first
+ * @returns {{ report: object, files: Array<{ name: string, zip: object }> }}  the files that took rows
+ */
+export async function fillBeyond({ mode, reference = null, targets = [], products, mediaBySku, catalog, aliases, withPrices = false }) {
+  const ref = reference ? await openBeyondWorkbook(reference) : null;
+  const opened = mode === 'new' ? await Promise.all(targets.map(async (t) => ({ ...t, ...(await openBeyondWorkbook(t.zip)) }))) : [];
+  const { out, report } = planBeyondExport({
+    mode, reference: ref?.workbook ?? null, targets: opened.map((t) => t.workbook), products, mediaBySku, catalog, aliases, withPrices,
+  });
+  const files = [];
+  if (mode === 'update') {
+    await writeBeyondWorkbook(ref, out);
+    files.push({ name: null, zip: ref.zip });
+  } else {
+    for (const t of opened) {
+      if (!t.workbook.sheets.some((s) => (out.get(s) ?? []).length)) continue;
+      await writeBeyondWorkbook(t, out);
+      files.push({ name: t.name, zip: t.zip });
+    }
+  }
+  return { report, files };
 }
 
 function save(blob, fileName) {
@@ -94,45 +133,75 @@ function save(blob, fileName) {
   URL.revokeObjectURL(url);
 }
 
+const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
 /**
- * Fills Beyond's product file for `productList` and downloads it.
+ * Fills Beyond's file for `productList` and downloads it.
  *
- * @param {{ storage_path: string, file_name: string, uploaded_at?: string }} template  Beyond's product export, from Templates
+ * @param {object[]} templates  every BB&B / Overstock US template (both purposes: a new listing also reads the Product Export)
  * @param {Array<{ product: object, media: object[] }>} productList
- * @param {{ task?: object, withPrices?: boolean }} [options]  `task`: a taskProgress reporter;
- *   `withPrices`: also rewrite cost, MAP and MSRP of the listings that exist (a new one always takes them)
+ * @param {{ purpose?: 'new_listing'|'update', task?: object, withPrices?: boolean }} [options]
+ *   `purpose`: which file — asked of the person when Templates has both; `task`: a taskProgress reporter;
+ *   `withPrices`: an update also rewrites cost, MAP and MSRP (a new listing always takes them)
  * @returns {{ count: number, files: number, message: string, report: object, reports: object[] }}
  */
-export async function generateBeyondExport(template, productList, { task = null, withPrices = false } = {}) {
+export async function generateBeyondExport(templates, productList, { purpose = null, task = null, withPrices = false } = {}) {
   if (!productList?.length) throw new Error('No products selected.');
-  if (!template?.storage_path) throw new Error('Beyond\'s product file is not in Templates: upload the Product Export downloaded from the portal under BB&B / Overstock US, with no category.');
+  const { productExport, firstCost } = beyondTemplates(templates);
+  const mode = purpose === 'update' || (!purpose && productExport && !firstCost.length) ? 'update' : 'new';
+  if (mode === 'update' && !productExport) {
+    throw new Error("Beyond's Product Export is not in Templates: download it from the portal and upload it under BB&B / Overstock US as \"Update listing\".");
+  }
+  if (mode === 'new' && !firstCost.length) {
+    throw new Error("No First Cost file is in Templates: download it from the portal for the categories you need and upload it under BB&B / Overstock US as \"New listing\".");
+  }
 
-  task?.step('Downloading Beyond\'s file…');
-  const [{ data: blob, error }, context, JSZip] = await Promise.all([
-    supabase.storage.from('templates').download(template.storage_path),
+  task?.step(mode === 'update' ? "Downloading Beyond's Product Export…" : "Downloading Beyond's files…");
+  const wanted = mode === 'update' ? [productExport] : [...firstCost, ...(productExport ? [productExport] : [])];
+  let got = 0;
+  const fetching = task?.part(0, 0.2);
+  const [context, JSZip, ...blobs] = await Promise.all([
     loadCatalog(),
     loadJSZip(),
+    ...wanted.map(async (t) => {
+      const { data, error } = await supabase.storage.from('templates').download(t.storage_path);
+      if (error) throw new Error(`Could not download ${t.file_name}: ${error.message}`);
+      got += 1;
+      fetching?.count(got, wanted.length);
+      return data;
+    }),
   ]);
-  if (error) throw new Error(`Could not download Beyond's file: ${error.message}`);
-  task?.progress(0.2, 'Opening the file…');
-  const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+  if (task) await task.step('Finding each product on Beyond…');
+  const zips = await Promise.all(blobs.map(async (b) => JSZip.loadAsync(await b.arrayBuffer())));
+  const zipOf = (t) => zips[wanted.indexOf(t)];
 
   const mediaBySku = new Map(productList.map((p) => [p.product.sku, p.media ?? []]));
-  const { report } = await fillBeyondWorkbook(zip, {
-    products: productList.map((p) => p.product), mediaBySku, ...context, withPrices, task: task?.part(0.2, 0.55),
+  const { report, files } = await fillBeyond({
+    mode,
+    reference: productExport && wanted.includes(productExport) ? zipOf(productExport) : null,
+    targets: mode === 'new' ? firstCost.map((t) => ({ name: t.file_name, zip: zipOf(t) })) : [],
+    products: productList.map((p) => p.product), mediaBySku, ...context, withPrices,
   });
   const written = [...report.updated, ...report.added, ...report.options].map((e) => e.sku);
-  if (!written.length) throw new Error(`Nothing to write. ${describeBeyondExport(report)}`);
+  if (!written.length) throw new Error(describeBeyondExport(report));
 
-  const writing = task?.part(0.55, 1);
+  const writing = task?.part(0.45, 1);
   writing?.progress(0, 'Writing the file…');
-  const output = await zip.generateAsync({
-    type: 'blob',
-    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    compression: 'DEFLATE',
-  }, writing ? (meta) => writing.progress(meta.percent / 100) : undefined);
-  const what = written.length === 1 ? written[0] : `${written.length}_products`;
-  save(output, `BBB_Overstock_${what.replace(/[^\w-]+/g, '_')}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  const blobsOut = [];
+  for (const [i, f] of files.entries()) {
+    const slice = writing?.part(i / files.length, (i + 1) / files.length);
+    blobsOut.push(await f.zip.generateAsync({ type: 'blob', mimeType: XLSX, compression: 'DEFLATE' }, slice ? (meta) => slice.progress(meta.percent / 100) : undefined));
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  const what = (written.length === 1 ? written[0] : `${written.length}_products`).replace(/[^\w-]+/g, '_');
+  const tag = mode === 'update' ? 'Update' : 'New';
+  if (files.length === 1) save(blobsOut[0], `BBB_Overstock_${tag}_${what}_${day}.xlsx`);
+  else {
+    // Several First Cost files took products: one ZIP, each under its own name.
+    const bundle = new JSZip();
+    files.forEach((f, i) => bundle.file(f.name, blobsOut[i]));
+    save(await bundle.generateAsync({ type: 'blob', compression: 'DEFLATE' }), `BBB_Overstock_${tag}_${what}_${day}.zip`);
+  }
 
   const fresh = report.added.length + report.options.length;
   logActivity({
@@ -140,14 +209,14 @@ export async function generateBeyondExport(template, productList, { task = null,
     entityType: 'product',
     entityId: written.length === 1 ? written[0] : `${written.length} products`,
     target: 'bbb',
-    summary: `Downloaded the BB&B / Overstock listing file for ${written.length === 1 ? written[0] : `${written.length} products`} (${report.updated.length} updated, ${fresh} new)`,
+    summary: `Downloaded the BB&B / Overstock ${mode === 'update' ? 'update' : 'new listing'} file for ${written.length === 1 ? written[0] : `${written.length} products`} (${report.updated.length} updated, ${fresh} new)`,
     // `listing` + `skus`: the shape the EOS ScoreCard counts (lib/listingExportLog.js).
     metadata: {
-      listing: true, purpose: fresh ? 'new_listing' : 'update', count: written.length, skus: written,
+      listing: true, purpose: mode === 'update' ? 'update' : 'new_listing', count: written.length, skus: written,
       updated: report.updated.map((e) => e.sku), added: report.added.map((e) => e.sku),
       options: report.options.map((e) => `${e.sku} → ${e.of}`), skipped: report.skipped.map((e) => e.sku),
-      file: template.file_name, with_prices: withPrices,
+      files: mode === 'update' ? [productExport.file_name] : files.map((f) => f.name), with_prices: withPrices,
     },
   });
-  return { count: written.length, files: 1, message: describeBeyondExport(report), report, reports: report.fill };
+  return { count: written.length, files: files.length, message: describeBeyondExport(report), report, reports: report.fill };
 }
