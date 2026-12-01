@@ -24,6 +24,7 @@ import { isFaucetCategory, isKitchenFaucetCategory, isWallMounted } from '@/feat
 import { findCountry } from '@/features/products/lib/countries';
 import { faucetIncluded } from '@/features/products/lib/includedFaucet';
 import { isYes } from '../exports/templateFiller';
+import { amazonTitle } from './amazonTitles';
 
 /** The phone Beyond shows for the warranty (the listings' own, in its xxx-xxx-xxxx form). */
 export const BEYOND_WARRANTY_PHONE = '855-789-5352';
@@ -152,19 +153,41 @@ export function beyondPdfs(product, media) {
 
 // ── Pieces of the rules ───────────────────────────────────────────────────────
 
-/** "STYLISH " + the General Title; on a product with several options, without the finish of one. */
+/**
+ * How long a Product Name may be before Beyond calls it "too long for users
+ * to quickly identify your product" (its note on the first upload, 2026-12-01,
+ * for names of 103 and 109 characters). Beyond gives no number: the 47 newest
+ * listings are 83 characters at most, a dozen of them exactly 79.
+ */
+export const BEYOND_NAME_ADVISED = 80;
+
+const escapeRe = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const brandFirst = (brand, title) => (brand ? `${brand.toUpperCase()} ${title.replace(new RegExp(`^${escapeRe(brand)}\\b\\s*`, 'i'), '')}`.trim() : title);
+
+/**
+ * The Product Name: the brand in capitals + the General Title (on a product
+ * with several options, without the finish of one). When that is longer than
+ * Beyond advises, the PIM's SHORT name takes its place — the one its Amazon
+ * rules build from the product's own data (brand, model, size, material,
+ * mounting, what it is): "AZUNI Laval 32 inch Stainless Steel Dual Mount
+ * Workstation Kitchen Sink".
+ */
 export function beyondTitle(product, { grouped = false } = {}) {
-  let title = String(product.attributes?.general_title_en ?? '').replace(/\s+/g, ' ').trim();
+  const title = String(product.attributes?.general_title_en ?? '').replace(/\s+/g, ' ').trim();
   if (!title) return '';
   const brand = String(product.brand ?? '').trim();
-  if (grouped && product.finish) {
-    const finish = String(product.finish).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const without = title.replace(new RegExp(`(^|\\s)${finish}(?=\\s|$|,)`, 'i'), '$1').replace(/\s+/g, ' ').replace(/\s+,/g, ',').trim();
-    if (without.length > 10) title = without;
-  }
-  if (!brand) return title;
-  const own = new RegExp(`^${brand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b\\s*`, 'i');
-  return `${brand.toUpperCase()} ${title.replace(own, '')}`.trim();
+  // A product with several options is not named after the finish of one.
+  const finish = grouped ? String(product.finish ?? '').trim() : '';
+  const neutral = (text) => {
+    if (!finish) return text;
+    const without = text.replace(new RegExp(`(,\\s*|(^|\\s))${escapeRe(finish)}(?=\\s|$|,)`, 'i'), '$2').replace(/\s+/g, ' ').replace(/\s+,/g, ',').replace(/,\s*$/, '').trim();
+    return without.length > 10 ? without : text;
+  };
+  const full = brandFirst(brand, neutral(title));
+  if (full.length <= BEYOND_NAME_ADVISED) return full;
+  let short;
+  try { short = brandFirst(brand, neutral(String(amazonTitle(product, { colorVariant: false })?.name ?? '').trim())); } catch { short = ''; }
+  return short.length <= BEYOND_NAME_ADVISED && short.length > brand.length + 10 ? short : full;
 }
 
 function warrantyLength(a) {
