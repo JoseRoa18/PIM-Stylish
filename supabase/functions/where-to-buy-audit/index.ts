@@ -114,7 +114,7 @@ import { resolveWixSite, siteSells } from "../_shared/wixSites.ts";
 import { WTB_RETAILERS, wtbRetailer, cleanWtbUrl, linksToShow, isHiddenLink, withWhereToBuySection } from "../_shared/whereToBuy.js";
 import { readProductPage, menardsRead, lowesRecordRead, pimCatalog, skuCheck, SURE_READERS, ronaServiceUrl, withRonaService } from "../_shared/pageProduct.js";
 import { normSku } from "../_shared/pageReaders/common.js";
-import { PAGE_STORES, readingCounts } from "../_shared/pageStores.js";
+import { PAGE_STORES, readingCounts, followsMonthlyPromo } from "../_shared/pageStores.js";
 import { priceOff } from "../_shared/priceTolerance.js";
 import { etToday, periodOfDay, prevPeriod, promoWindow, shiftDay, PROMO_DATE_COLUMNS, type Market } from "../_shared/promoCalendar.ts";
 // Price Alignment's own report (the Pricing page's code), for the problems
@@ -2089,7 +2089,9 @@ async function promoReread(opts: { asOf?: string; dryRun?: boolean } = {}) {
       const starts = w.start === today;
       const ends = shiftDay(w.end, 1) === today;
       if (!starts && !ends) continue;
-      const stores = PAGE_STORES.filter((s: { market: string }) => s.market === market);
+      // Not a store the promotion is never the expected price of (the small
+      // online dealers, always at MAP): its pages have nothing new to show.
+      const stores = PAGE_STORES.filter((s: { market: string }) => s.market === market && followsMonthlyPromo(s, p.period));
       const members = (p.promotion_prices ?? []).filter((r) => (market === "us" ? r.in_us : r.in_ca) ?? ((market === "us" ? r.promo_price_usd : r.promo_price_cad) !== null)).map((r) => r.sku);
       if (!stores.length || !members.length) continue;
       changes.push(`${p.name ?? p.period} ${starts ? "starts" : "ended yesterday"} (${market === "ca" ? "Canada" : "USA"}, ${members.length} products, ${stores.map((s: { key: string }) => s.key).join(", ")})`);

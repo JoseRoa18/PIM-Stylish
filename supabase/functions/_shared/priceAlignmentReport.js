@@ -6,7 +6,7 @@
 // view, and `readingsOfOneStore` reads a store's page readings alone (a run of
 // the server is about one tab, the app shows them all).
 import { etToday, promoWindow, windowContains, periodOfDay, prevPeriod, shiftDay, PROMO_DATE_COLUMNS } from './promoCalendar.ts';
-import { PAGE_STORES } from './pageStores.js';
+import { PAGE_STORES, followsMonthlyPromo } from './pageStores.js';
 import { NLP_MIN_DISCOUNT, NLP_CATEGORIES, nlpDiscount } from './homeDepotCaNlp.js';
 import { priceOff } from './priceTolerance.js';
 
@@ -133,10 +133,10 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
     // window is open today sets the expected price.
     const todayET = today ?? etToday();
     for (const promo of activePromos ?? []) {
-      // A store that follows the promotions only from one month on stays at
-      // its regular price before it (`promosFrom` in pageStores.js: the small
-      // online dealers, at MAP until December 2026's promotion).
-      if (cfg.promosFrom && promo.period < cfg.promosFrom) continue;
+      // A store no monthly promotion applies to stays at its regular price
+      // (`followsMonthlyPromo` in pageStores.js: the small online dealers are
+      // always at MAP).
+      if (!followsMonthlyPromo(cfg, promo.period)) continue;
       const w = promoWindow(promo, cfg.market);
       if (!windowContains(w, todayET)) continue;
       for (const row of promo.promotion_prices ?? []) {
@@ -220,8 +220,8 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
     const changes = new Map();
     const mark = (sku, day) => { if (day <= today && (!changes.has(sku) || day > changes.get(sku))) changes.set(sku, day); };
     for (const promo of [...monthly, ...deals]) {
-      // Never this store's price (`promosFrom`), so it changed nothing there.
-      if (cfg.promosFrom && promo.period < cfg.promosFrom) continue;
+      // Never this store's price (`followsMonthlyPromo`), so it changed nothing there.
+      if (!followsMonthlyPromo(cfg, promo.period)) continue;
       const w = promoWindow(promo, cfg.market);
       for (const row of promo.promotion_prices ?? []) {
         const member = 'in_us' in row ? ((cfg.market === 'us' ? row.in_us : row.in_ca) ?? row[promoField] != null) : row[promoField] != null;
