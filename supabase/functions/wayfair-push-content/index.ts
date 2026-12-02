@@ -184,7 +184,7 @@ Deno.serve(async (req) => {
         `query statusOfUpdateRequest($input: StatusOfUpdateRequestInput!) {
           statusOfUpdateRequest(input: $input) {
             requestId validationOnly status
-            problems { code title detail catalogEntityIdentifier catalogEntityProperty inputValue }
+            problems { code title detail catalogEntityIdentifier catalogEntityProperty catalogEntityPropertyId inputValue }
             successfulUpdates { entityIdentifier catalogEntityProperty }
           }
         }`,

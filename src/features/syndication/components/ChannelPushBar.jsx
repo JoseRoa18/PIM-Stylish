@@ -3,6 +3,7 @@ import { AlertTriangle, Loader2, UploadCloud } from 'lucide-react';
 import Dialog from '@/components/ui/Dialog';
 import { startTask } from '@/lib/taskProgress';
 import { WIX_SITES } from '../lib/wixSites';
+import { reasonsLine } from '../lib/wayfairMessages';
 
 // "Push <store>" on every marketplace card of the product page (user,
 // 2026-11-04): one button that sends everything the PIM has to that store,
@@ -51,10 +52,30 @@ function planFor(channel, product, linked, extra) {
       run: async ({ task }) => {
         const { pushEverythingToWayfair } = await import('../api/wayfairSync');
         const r = await pushEverythingToWayfair(sku, { supplier: usa ? 'USA' : 'CAN', market: usa ? 'US' : 'CA', task });
-        const refused = [r.specs?.ok ? null : `specs (${r.specs?.error})`, ...r.media.filter((m) => m.error).map((m) => m.step)].filter(Boolean);
-        const sent = r.media.filter((m) => !m.error).map((m) => `${m.count} ${m.step}`);
-        if (!r.specs?.ok && !sent.length) throw new Error(`Wayfair refused it: ${refused.join(', ')}`);
-        return `Sent to Wayfair${r.specs?.ok ? ' · specs' : ''}${sent.length ? ` · ${sent.join(', ')}` : ''}${refused.length ? ` · refused: ${refused.join(', ')}` : ''} — "Review push…" shows what Wayfair did`;
+        // What Wayfair DID with each part, not what it took: it judges a request
+        // after taking it, and a blocked one applies nothing.
+        const applied = []; const waiting = []; const failed = [];
+        if (r.specs?.ok) (r.specs.outcome?.state === 'applied' ? applied : waiting).push('the spec attributes');
+        else failed.push(`the spec attributes — ${r.specs?.error ?? 'refused'}`);
+        for (const m of r.media) {
+          const o = m.outcome;
+          if (m.error) failed.push(`${m.step} — ${m.error}`);
+          else if (o?.state === 'applied') applied.push(`${m.count} ${m.step}`);
+          else if (o?.state === 'partly') { applied.push(`${o.applied} of ${m.count} ${m.step}`); failed.push(`${m.step} — ${reasonsLine(o.reasons)}`); }
+          else if (o?.state === 'blocked') failed.push(`${m.step} — ${reasonsLine(o.reasons) || 'blocked'}`);
+          else waiting.push(`${m.count} ${m.step}`);
+        }
+        const text = [
+          applied.length ? `Wayfair applied ${applied.join(', ')}` : null,
+          waiting.length ? `${applied.length ? 'still' : 'Still'} processing: ${waiting.join(', ')}` : null,
+          failed.length ? `${applied.length || waiting.length ? 'not' : 'Not'} applied: ${failed.join('; ')}` : null,
+        ].filter(Boolean).join(' · ');
+        if (failed.length) {
+          const err = new Error(text);
+          err.partial = applied.length > 0 || waiting.length > 0; // something did go: the card below is read again
+          throw err;
+        }
+        return text || 'Nothing to send to Wayfair';
       },
     };
   }
@@ -150,6 +171,7 @@ export default function ChannelPushBar({ channel, product, linked, extra, onPush
     } catch (err) {
       task.fail(err);
       setState({ ok: false, text: err.message });
+      if (err.partial) onPushed?.();
     }
   }
 

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Loader2, RefreshCw, Image as ImageIcon, Film, FileText, Ruler } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock, Loader2, RefreshCw, Image as ImageIcon, Film, FileText, Ruler } from 'lucide-react';
 import Dialog from '@/components/ui/Dialog';
 import { planWayfairPush, pushWayfairMedia, pushWayfairAttributes, checkWayfairRequestStatus, setWayfairLeadImage } from '../api/wayfairSync';
+import { readOutcome } from '../lib/wayfairMessages';
 import { startTask } from '@/lib/taskProgress';
 
 const STEP_ICON = { specs: Ruler, images: ImageIcon, videos: Film, documents: FileText };
@@ -61,10 +62,19 @@ export default function WayfairPushDialog({ sku, supplier = 'CAN', market, label
   ];
   const active = steps.filter((s) => enabled[s.key] && s.count > 0);
 
+  // A step ends as what Wayfair DID with it, never as "sent": Wayfair takes a
+  // request and judges it afterwards, and a blocked request applies nothing.
+  //   applied | partly (some files, not all) | blocked | pending (no answer yet)
+  //   error (Wayfair did not take the request) | skipped
   async function push() {
     setPhase('pushing');
     const log = [];
     const record = (entry) => { log.push(entry); setProgress([...log]); };
+    const settle = (key, patch) => {
+      const i = log.findIndex((l) => l.key === key);
+      if (i >= 0) log[i] = { ...log[i], ...patch };
+      setProgress([...log]);
+    };
     // Stages: the spec attributes (one call), then the media (one call).
     const doSpecs = enabled.specs && specChanges.length > 0;
     const mediaOn = { images: enabled.images, videos: enabled.videos, documents: enabled.documents };
@@ -72,32 +82,40 @@ export default function WayfairPushDialog({ sku, supplier = 'CAN', market, label
     const stages = (doSpecs ? 1 : 0) + (doMedia ? 1 : 0);
     const task = startTask(`Wayfair push · ${sku}`, { detail: doSpecs ? 'Sending the spec attributes…' : 'Sending the media…' });
     try {
-      if (enabled.specs && specChanges.length > 0) {
+      if (doSpecs) {
         record({ key: 'specs', label: 'Spec attributes', state: 'running', count: specChanges.length });
         try {
           const r = await pushWayfairAttributes(sku, { validateOnly: false, supplier, market });
-          log[log.length - 1] = { ...log[log.length - 1], state: 'sent', requestId: r?.mutation?.requestId ?? null };
+          settle('specs', { state: r?.outcome?.state ?? 'pending', requestId: r?.mutation?.requestId ?? null, reasons: r?.outcome?.reasons ?? [], notes: r?.outcome?.notes ?? [], titles: r?.titles ?? {} });
         } catch (e) {
-          log[log.length - 1] = { ...log[log.length - 1], state: 'error', error: e.message };
+          settle('specs', e.outcome
+            ? { state: 'blocked', requestId: e.requestId ?? null, reasons: e.outcome.reasons, notes: e.outcome.notes }
+            : { state: 'error', error: e.message });
         }
-        setProgress([...log]);
         if (doMedia) task.count(1, stages, `Sending the media to ${label}… (step 2 of 2)`);
       }
-      const mediaSteps = { images: enabled.images, videos: enabled.videos, documents: enabled.documents };
-      if (Object.values(mediaSteps).some(Boolean) && (plan?.steps ?? []).some((s) => mediaSteps[s.key] && s.items.length)) {
-        for (const s of plan.steps) if (mediaSteps[s.key] && s.items.length) record({ key: s.key, label: s.label, state: 'running', count: s.items.length });
-        const r = await pushWayfairMedia(sku, { steps: mediaSteps, supplier, market });
-        for (const res of r.results ?? []) {
-          const i = log.findIndex((l) => l.key === res.step);
-          if (i >= 0) log[i] = { ...log[i], state: res.error ? 'error' : 'sent', requestId: res.requestId, error: res.error };
-        }
+      if (doMedia) {
+        for (const s of plan.steps) if (mediaOn[s.key] && s.items.length) record({ key: s.key, label: s.label, state: 'running', count: s.items.length });
+        await pushWayfairMedia(sku, {
+          steps: mediaOn,
+          supplier,
+          market,
+          onOutcome: (res) => settle(res.step, res.error
+            ? { state: 'error', error: res.error, requestId: res.requestId }
+            : { state: res.outcome?.state ?? 'pending', requestId: res.requestId, reasons: res.outcome?.reasons ?? [], notes: res.outcome?.notes ?? [], applied: res.outcome?.applied ?? 0 }),
+        });
+        // Wayfair refused a step: the ones after it were never sent.
         for (const l of log) if (l.state === 'running') l.state = 'skipped';
         setProgress([...log]);
       }
-      const failed = log.filter((l) => l.state === 'error');
-      if (failed.length) task.fail(`${failed.map((l) => l.label).join(', ')} failed: ${failed[0].error ?? ''}`);
-      else task.finish(`Sent to ${label} · check what Wayfair did`);
-      onPushed?.();
+      const names = (list) => list.map((l) => l.label.toLowerCase()).join(', ');
+      const failed = log.filter((l) => ['error', 'blocked', 'partly'].includes(l.state));
+      const waiting = log.filter((l) => l.state === 'pending');
+      if (failed.length) task.fail(`Wayfair did not apply: ${names(failed)}`);
+      else if (waiting.length) task.finish(`Sent to ${label} · Wayfair is still processing ${names(waiting)}`);
+      else task.finish(`${label} applied it`);
+      // A push Wayfair blocked whole changed nothing there: the product is not marked as pushed.
+      if (log.some((l) => ['applied', 'partly', 'pending'].includes(l.state))) onPushed?.();
     } catch (e) {
       task.fail(e);
       throw e;
@@ -106,8 +124,7 @@ export default function WayfairPushDialog({ sku, supplier = 'CAN', market, label
     }
   }
 
-  const imagesRequest = progress.find((p) => p.key === 'images' && p.requestId);
-  const imagesDone = imagesRequest && status[imagesRequest.requestId]?.status === 'COMPLETED' && !(status[imagesRequest.requestId]?.problems?.length);
+  const imagesDone = progress.some((p) => p.key === 'images' && p.state === 'applied');
 
   async function forceLead() {
     setLead('busy');
@@ -123,9 +140,10 @@ export default function WayfairPushDialog({ sku, supplier = 'CAN', market, label
     }
   }
 
+  // Reads again what Wayfair did: for a step it had not answered yet, and the lead.
   async function refreshStatus() {
     setChecking(true);
-    const ids = [...progress.map((p) => p.requestId), lead?.requestId].filter(Boolean);
+    const ids = [...progress.filter((p) => p.state === 'pending').map((p) => p.requestId), lead?.requestId].filter(Boolean);
     // One status read per request id, one after the other.
     const task = startTask(`Wayfair status · ${sku}`, { detail: 'Asking Wayfair what it did…' });
     try {
@@ -135,8 +153,19 @@ export default function WayfairPushDialog({ sku, supplier = 'CAN', market, label
         try { out[id] = await checkWayfairRequestStatus(id, { supplier }); } catch (e) { out[id] = { error: e.message }; }
       }
       setStatus(out);
-      const problems = Object.values(out).filter((x) => x.error || x.problems?.length).length;
-      task.finish(ids.length ? `${ids.length} request${ids.length === 1 ? '' : 's'} read${problems ? ` · ${problems} with problems` : ''}` : 'No request to check');
+      const next = progress.map((p) => {
+        // Only a step Wayfair had not answered: applied and blocked are final.
+        const read = p.requestId && p.state === 'pending' ? out[p.requestId] : null;
+        if (!read || read.error) return p;
+        const o = readOutcome(read, p.titles ?? {});
+        return { ...p, state: o.state, reasons: o.reasons, notes: o.notes, applied: o.applied };
+      });
+      setProgress(next);
+      const failed = next.filter((p) => ['error', 'blocked', 'partly'].includes(p.state)).length;
+      const waiting = next.filter((p) => p.state === 'pending').length;
+      task.finish(ids.length
+        ? `${ids.length} request${ids.length === 1 ? '' : 's'} read${failed ? ` · ${failed} not applied` : ''}${waiting ? ` · ${waiting} still processing` : ''}`
+        : 'No request to check');
     } catch (e) {
       task.fail(e);
       throw e;
@@ -257,22 +286,54 @@ export default function WayfairPushDialog({ sku, supplier = 'CAN', market, label
       )}
 
       {phase !== 'review' && (
-        <ol className="space-y-2" aria-live="polite">
-          {progress.map((p) => (
-            <li key={p.key} className="flex items-center gap-3 text-body-sm rounded-xl border border-outline-variant px-4 py-3">
-              {p.state === 'running' ? <Loader2 className="w-4 h-4 animate-spin text-on-surface-variant" /> : p.state === 'sent' ? <CheckCircle2 className="w-4 h-4 text-success" /> : p.state === 'error' ? <AlertCircle className="w-4 h-4 text-error" /> : <span className="w-4 h-4" />}
-              <span className="text-on-surface font-medium">{p.label}</span>
-              <span className="text-on-surface-variant">· {p.count} {p.key === 'specs' ? 'changes' : 'items'}</span>
-              <span className="ml-auto text-on-surface-variant font-mono truncate max-w-[16rem]">{p.error ? <span className="text-error font-sans">{p.error}</span> : p.requestId ? `request ${p.requestId}` : p.state}</span>
-              {p.requestId && status[p.requestId] && (
-                <span className={`text-label-md ${status[p.requestId].error || status[p.requestId].problems?.length ? 'text-error' : 'text-success'}`}>
-                  {status[p.requestId].error ?? `${status[p.requestId].status} · ${status[p.requestId].successfulUpdates?.length ?? 0} ok · ${status[p.requestId].problems?.length ?? 0} problems`}
-                </span>
-              )}
-            </li>
-          ))}
-          {phase === 'done' && <p className="text-body-sm text-on-surface-variant">Wayfair processes requests in the background; "Check what Wayfair did" reads each outcome. New images land beside the ones Wayfair already holds: once the request completes, remove the old set in Partner Home (Variant Media). The lead takes 15 minutes to a few hours to apply; documents get their type and language in Partner Home after the upload.</p>}
-        </ol>
+        // Focusable: on a phone the results scroll, and they hold no control of their own.
+        <div tabIndex={0} role="group" aria-label="What Wayfair did with each step" className="space-y-2 rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30">
+          <ol className="space-y-2" aria-live="polite">
+            {progress.map((p) => {
+              const bad = p.state === 'blocked' || p.state === 'error';
+              const said = p.state === 'running' ? 'Sending…'
+                : p.state === 'applied' ? 'Applied by Wayfair'
+                  : p.state === 'partly' ? `${p.applied} of ${p.count} applied`
+                    : p.state === 'blocked' ? 'Blocked by Wayfair: nothing was applied'
+                      : p.state === 'pending' ? 'Wayfair is still processing it'
+                        : p.state === 'error' ? 'Wayfair did not take it'
+                          : 'Not sent';
+              return (
+                <li key={p.key} className="text-body-sm rounded-xl border border-outline-variant px-4 py-3">
+                  <div className="flex items-center gap-3 flex-wrap">
+                    {p.state === 'running' ? <Loader2 className="w-4 h-4 animate-spin text-on-surface-variant" aria-hidden />
+                      : p.state === 'applied' ? <CheckCircle2 className="w-4 h-4 text-success" aria-hidden />
+                        : bad ? <AlertCircle className="w-4 h-4 text-error" aria-hidden />
+                          : p.state === 'partly' ? <AlertCircle className="w-4 h-4 text-warning" aria-hidden />
+                            : p.state === 'pending' ? <Clock className="w-4 h-4 text-on-surface-variant" aria-hidden />
+                              : <span className="w-4 h-4" />}
+                    <span className="text-on-surface font-medium">{p.label}</span>
+                    <span className="text-on-surface-variant">· {p.count} {p.key === 'specs' ? 'changes' : 'items'}</span>
+                    <span
+                      className={`ml-auto ${bad ? 'text-error font-medium' : p.state === 'applied' ? 'text-success' : p.state === 'partly' ? 'text-warning font-medium' : 'text-on-surface-variant'}`}
+                      title={p.requestId ? `Wayfair request ${p.requestId}${status[p.requestId]?.status ? ` · ${status[p.requestId].status}` : ''}` : undefined}
+                    >
+                      {said}
+                    </span>
+                  </div>
+                  {p.error && <p className="mt-1.5 pl-7 text-error break-words">{p.error}</p>}
+                  {p.reasons?.length > 0 && (
+                    <ul className="mt-1.5 pl-7 space-y-0.5 text-on-surface break-words">
+                      {p.reasons.slice(0, 6).map((r) => <li key={r}>{r}</li>)}
+                      {p.reasons.length > 6 && <li className="text-on-surface-variant">and {p.reasons.length - 6} more</li>}
+                    </ul>
+                  )}
+                  {p.notes?.length > 0 && (
+                    <p className="mt-1.5 pl-7 text-on-surface-variant break-words">
+                      Wayfair also noted: {p.notes.slice(0, 4).join(' · ')}{p.notes.length > 4 ? ` · and ${p.notes.length - 4} more` : ''}
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+          {phase === 'done' && <p className="text-body-sm text-on-surface-variant">Each step says what Wayfair did with it. A blocked step applied nothing: one value Wayfair refuses stops the whole step, and its reasons are listed under it. A step still processing can be read again with "Check what Wayfair did". New images land beside the ones Wayfair already holds: once they are applied, remove the old set in Partner Home (Variant Media). The lead takes 15 minutes to a few hours to apply; documents get their type and language in Partner Home after the upload.</p>}
+        </div>
       )}
     </Dialog>
   );

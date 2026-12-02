@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { logActivity } from '@/features/activity/api/activityLog';
+import { readOutcome, reasonsLine } from '../lib/wayfairMessages';
 
 /**
  * Invoke a Wayfair edge function and surface the function's real error message.
@@ -51,20 +52,37 @@ export async function planWayfairPush(sku, opts = {}) {
  * @param {boolean} [opts.validateOnly=false]
  */
 export async function pushWayfairMedia(sku, opts = {}) {
-  const { supplier = 'CAN', market, steps, validateOnly = false } = opts;
+  const { supplier = 'CAN', market, steps, validateOnly = false, onOutcome } = opts;
   const data = await invokeWayfair('wayfair-push-content', { sku, mode: 'push', supplier, market, steps, validateOnly });
-  if (!validateOnly) {
-    for (const r of data?.results ?? []) {
-      logActivity({
-        action: 'push',
-        entityType: 'product',
-        entityId: sku,
-        target: 'wayfair',
-        summary: `Pushed ${r.count} ${r.step} to Wayfair ${supplier}${data?.env === 'sandbox' ? ' (sandbox)' : ''}${r.error ? ' — refused' : ''}`,
-        metadata: { step: r.step, count: r.count, requestId: r.requestId, error: r.error ?? null, env: data?.env ?? null, supplier },
-      });
-    }
-  }
+  // Each step is a request of its own: what Wayfair did with it is read here,
+  // all at once (Wayfair has to fetch the files, so media takes longer than specs).
+  await Promise.all((data?.results ?? []).map(async (r) => {
+    r.outcome = r.requestId && !r.error ? await wayfairOutcome(r.requestId, { supplier, timeoutMs: 60000 }) : null;
+    onOutcome?.(r);
+    if (validateOnly) return;
+    const o = r.outcome;
+    const sandbox = data?.env === 'sandbox' ? ' (sandbox)' : '';
+    const summary = r.error ? `Wayfair ${supplier} refused the ${r.step} of ${sku}${sandbox}`
+      : o?.state === 'blocked' ? `Wayfair ${supplier} blocked the ${r.step} of ${sku}: none was applied${sandbox}`
+        : o?.state === 'partly' ? `Pushed ${r.count} ${r.step} to Wayfair ${supplier}${sandbox} — ${o.applied} applied, the rest refused`
+          : o?.state === 'applied' ? `Pushed ${r.count} ${r.step} to Wayfair ${supplier}${sandbox} — applied`
+            : `Sent ${r.count} ${r.step} to Wayfair ${supplier}${sandbox} — Wayfair has not answered yet`;
+    logActivity({
+      action: 'push',
+      entityType: 'product',
+      entityId: sku,
+      target: 'wayfair',
+      summary,
+      metadata: {
+        step: r.step, count: r.count, requestId: r.requestId, env: data?.env ?? null, supplier,
+        outcome: r.error ? 'refused' : o?.state ?? 'pending',
+        applied: o?.applied ?? null,
+        // `error` is what the EOS ScoreCard reads: a push Wayfair did not apply is no listing updated.
+        error: r.error ?? (o?.state === 'blocked' ? reasonsLine(o.reasons, 3) || 'Blocked by Wayfair' : null),
+        problems: o?.reasons?.length ? o.reasons.slice(0, 12) : undefined,
+      },
+    });
+  }));
   return data;
 }
 
@@ -81,9 +99,9 @@ export async function pushEverythingToWayfair(sku, { supplier = 'CAN', market, t
   const out = { specs: null, media: [] };
   try {
     const r = await pushWayfairAttributes(sku, { validateOnly: false, supplier, market });
-    out.specs = { ok: true, requestId: r?.mutation?.requestId ?? null };
+    out.specs = { ok: true, requestId: r?.mutation?.requestId ?? null, outcome: r?.outcome ?? null };
   } catch (e) {
-    out.specs = { ok: false, error: e.message };
+    out.specs = { ok: false, error: e.message, outcome: e.outcome ?? null };
   }
   task?.progress(0.4, 'Sending the images, videos and documents…');
   const r = await pushWayfairMedia(sku, { steps: { images: true, videos: true, documents: true }, supplier, market });
@@ -110,17 +128,66 @@ export async function pushWayfairAttributes(sku, opts = {}) {
   if (!dryRun && data?.mutation?.error) {
     throw new Error(`Wayfair rejected the update: ${data.mutation.error}`);
   }
-  if (!validateOnly && !dryRun) {
+  if (dryRun) return data;
+  // Wayfair TAKES a request and judges it afterwards, in a couple of seconds,
+  // and one refused value blocks the whole request: the request id is no proof
+  // of anything. Until 2026-12-02 the push ended here and was logged as pushed —
+  // 78 spec pushes in a row had been blocked without a word. What Wayfair did
+  // is read before the push is called done, and a blocked one is an error.
+  const requestId = data?.mutation?.requestId ?? null;
+  const outcome = requestId ? await wayfairOutcome(requestId, { supplier, titles: data.titles }) : readOutcome(null);
+  data.outcome = outcome;
+  const blocked = outcome.state === 'blocked';
+  if (!validateOnly) {
+    const sandbox = data?.env === 'sandbox' ? ' (sandbox)' : '';
     logActivity({
       action: 'push',
       entityType: 'product',
       entityId: sku,
       target: 'wayfair',
-      summary: `Pushed ${sku} spec attributes to Wayfair${data?.env === 'sandbox' ? ' (sandbox)' : ''}`,
-      metadata: { updates: data?.updates, changed: data?.changedCount, requestId: data?.mutation?.requestId, env: data?.env ?? null, supplier },
+      summary: blocked ? `Wayfair ${supplier} blocked the spec attributes of ${sku}: nothing was applied${sandbox}`
+        : outcome.state === 'applied' ? `Pushed ${sku} spec attributes to Wayfair ${supplier}${sandbox} — applied`
+          : `Sent ${sku} spec attributes to Wayfair ${supplier}${sandbox} — Wayfair has not answered yet`,
+      metadata: {
+        updates: data?.updates, changed: data?.changedCount, requestId, env: data?.env ?? null, supplier,
+        outcome: outcome.state,
+        // `error` is what the EOS ScoreCard reads: a blocked push is no listing updated.
+        error: blocked ? reasonsLine(outcome.reasons, 3) || 'Blocked by Wayfair' : null,
+        problems: outcome.reasons.length ? outcome.reasons.slice(0, 12) : undefined,
+      },
     });
   }
+  if (blocked) {
+    const err = new Error(`Wayfair ${validateOnly ? 'would block this update' : 'blocked the update: nothing was applied'}. ${reasonsLine(outcome.reasons, 3)}`.trim());
+    err.outcome = outcome;
+    err.requestId = requestId;
+    throw err;
+  }
   return data;
+}
+
+/**
+ * What Wayfair did with a request, once it has answered: it is asked again
+ * every couple of seconds until it says COMPLETED or BLOCKED, for `timeoutMs`
+ * at most (specs settle in about two seconds, media in under a minute). A
+ * request still in progress then comes back as `pending` — it can be read
+ * again later with its request id. `titles` names the attributes of a spec
+ * push. Never throws: a status that cannot be read is `pending` with `error`.
+ */
+export async function wayfairOutcome(requestId, { supplier = 'CAN', titles = {}, timeoutMs = 30000 } = {}) {
+  const started = Date.now();
+  let last;
+  for (let turn = 0; ; turn += 1) {
+    await new Promise((ok) => setTimeout(ok, turn === 0 ? 1500 : 2500));
+    try {
+      last = await checkWayfairRequestStatus(requestId, { supplier });
+    } catch (e) {
+      last = { error: e.message };
+    }
+    if (last?.status === 'COMPLETED' || last?.status === 'BLOCKED') break;
+    if (Date.now() - started >= timeoutMs) break;
+  }
+  return { ...readOutcome(last, titles), requestId };
 }
 
 /**

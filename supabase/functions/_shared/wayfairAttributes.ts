@@ -301,6 +301,25 @@ const includedCount = (p: Product, re: RegExp, extra = 0) => {
 };
 const includedCodes = (p: Product, re: RegExp, extra = "") =>
   isSinkCat(p) ? (extra || codesIn(accessories(p), re).join(", ") || "Does Not Apply") : "";
+// Wayfair's "Compatible <piece> Part Number" is for a piece sold APART that fits
+// the sink. When the piece comes WITH the sink — it is in "Pieces Included" —
+// Wayfair's own rule wants "Does Not Apply" there ("Since 'Pieces Included' is
+// set to 'Sink Grid', this value should be 'Does Not Apply'"), and one refused
+// attribute blocks the whole request: every spec push of a kitchen sink sold
+// with its grid, its cutting board or its colander was blocked for it, with the
+// PIM saying "pushed" (found 2026-12-02; until then the rule sent the included
+// piece's own model — G-612, A-906, A-06). Wayfair has no such rule for the
+// basket strainer. The push applies the same to the Pieces Included a listing
+// already holds (DNA_WHEN_PIECE_INCLUDED).
+export const DNA_WHEN_PIECE_INCLUDED: Record<string, string> = {
+  "Compatible Sink Grid Part Number": "Sink Grid",
+  "Compatible Cutting Board Part Number": "Cutting Board",
+  "Compatible Colander Part Number": "Colander",
+  // A faucet sold with its deck plate (B-114): the same rule on Wayfair's side.
+  "Compatible Deck Plate Part Number": "Deck Plate",
+};
+const compatibleCodes = (p: Product, title: string, re: RegExp, extra = "") =>
+  isSinkCat(p) && piecesIncluded(p).includes(DNA_WHEN_PIECE_INCLUDED[title]) ? "Does Not Apply" : includedCodes(p, re, extra);
 const sinkDNA = (p: Product, faucetValue: () => string = () => "") => (isSinkCat(p) ? "Does Not Apply" : faucetValue());
 // What Wayfair asks about the faucet a sink comes with and the PIM does not
 // keep (its features, a side spray): "Does Not Apply" on a sink sold without
@@ -347,7 +366,13 @@ export const EXACT_RULES: Record<string, (p: Product) => RuleValue> = {
   "Material": (p) => wayfairMaterial(p),
   "Finish": (p) => finish(p.finish),
   "Warranty Length": (p) => String(attr(p).warranty_length ?? ""),
-  "Full or Limited Warranty": (p) => String(attr(p).warranty ?? ""),
+  // Wayfair's two answers are "Full" and "Limited" (what its listings hold); the
+  // PIM's Warranty field also says "Full Warranty" (17 accessories), which
+  // Wayfair refuses as a word of our own — and that blocks the whole request.
+  "Full or Limited Warranty": (p) => {
+    const w = String(attr(p).warranty ?? "");
+    return /full/i.test(w) ? "Full" : /limited/i.test(w) ? "Limited" : "";
+  },
   // A divider only exists on multi-basin sinks; single-bowl → Does Not Apply.
   "Short Height Divider": (p) => {
     const bowls = Number(num(p.number_of_bowls ?? attr(p).number_of_bowls));
@@ -379,13 +404,13 @@ export const EXACT_RULES: Record<string, (p: Product) => RuleValue> = {
   "Number of Sink Grids Included": (p) =>
     (isSinkCat(p) && !accessories(p).some((a) => /grid/i.test(a)) && attr(p).includes_grids === true) ? "" : includedCount(p, /grid/i),
   "Compatible Sink Grid Part Number": (p) =>
-    includedCodes(p, /grid/i, /^[A-Z]-?\d/i.test(String(attr(p).grids_model_code ?? "")) ? String(attr(p).grids_model_code) : ""),
+    compatibleCodes(p, "Compatible Sink Grid Part Number", /grid/i, /^[A-Z]-?\d/i.test(String(attr(p).grids_model_code ?? "")) ? String(attr(p).grids_model_code) : ""),
   "Colander Included": (p) => includedYesNo(p, /colander/i),
   "Number of Colanders Included": (p) => includedCount(p, /colander/i),
-  "Compatible Colander Part Number": (p) => includedCodes(p, /colander/i),
+  "Compatible Colander Part Number": (p) => compatibleCodes(p, "Compatible Colander Part Number", /colander/i),
   "Cutting Board Included": (p) => includedYesNo(p, /cutting board|bamboo board/i),
   "Number of Cutting Boards Included": (p) => includedCount(p, /cutting board|bamboo board/i),
-  "Compatible Cutting Board Part Number": (p) => includedCodes(p, /cutting board|bamboo board/i),
+  "Compatible Cutting Board Part Number": (p) => compatibleCodes(p, "Compatible Cutting Board Part Number", /cutting board|bamboo board/i),
   "Soap / Lotion Dispenser Included": (p) => includedYesNo(p, /soap/i),
   "Number of Soap Dispensers Included": (p) => includedCount(p, /soap/i),
   "Overflow Hole": (p) => (isSinkCat(p) ? (yesNo(attr(p).overflow) || (attr(p).overflow_location ? "Yes" : "No")) : ""),
@@ -434,7 +459,13 @@ export const EXACT_RULES: Record<string, (p: Product) => RuleValue> = {
   "Drain Included": (p) => (isSinkCat(p) ? (piecesIncluded(p).includes("Basket Strainer") ? "Yes" : "No") : ""),
   "Drain Assembly Included": (p) => (piecesIncluded(p).includes("Drain Assembly") ? "Yes" : (isSinkCat(p) || isFaucetCat(p) ? "No" : "")),
   "Sink Basket Strainer - Diameter": (p) => (isSinkCat(p) ? num(attr(p).drain_diameter_in) : ""),
-  "Warranty": (p) => (hasWarranty(p) ? ["Warranty Included", /full/i.test(String(attr(p).warranty ?? "")) ? "Full Warranty" : "Limited Warranty"] : []),
+  // ONE answer of Wayfair's list — "No Warranty", "Full Warranty", "Limited
+  // Warranty" on every class read on 2026-12-02. Until that day the rule sent
+  // "Warranty Included" beside it, a word that list no longer has ("Custom
+  // entries are not allowed for this field"), and Wayfair blocked every spec
+  // push for it: 78 pushes of 71 products from 2026-11-22, none applied. A
+  // product the PIM names no warranty for says nothing, so Wayfair's stays.
+  "Warranty": (p) => (hasWarranty(p) ? (/full/i.test(String(attr(p).warranty ?? "")) ? "Full Warranty" : "Limited Warranty") : ""),
   "Product Warranty": (p) => (hasWarranty(p) ? "Yes" : ""),
   // Faucets
   "Handle Material": (p) => String(attr(p).handle_material ?? ""),
@@ -446,7 +477,8 @@ export const EXACT_RULES: Record<string, (p: Product) => RuleValue> = {
   "Supply Line Included": (p) => (isFaucetCat(p) ? yesNo(attr(p).supply_line_included) : ""),
   "Deck Plate Included": (p) => (isFaucetCat(p) ? yesNo(attr(p).deck_plate_included) : ""),
   "Handle(s) Included": (p) => (isFaucetCat(p) ? yesNo(attr(p).handles_included) : ""),
-  "Compatible Deck Plate Part Number": (p) => (isFaucetCat(p) ? partList(attr(p).compatible_deck_plate) : ""),
+  "Compatible Deck Plate Part Number": (p) =>
+    (isFaucetCat(p) ? (piecesIncluded(p).includes("Deck Plate") ? "Does Not Apply" : partList(attr(p).compatible_deck_plate)) : ""),
   "Compatible Drain Assembly Part Number": (p) => (isFaucetCat(p) ? partList(attr(p).compatible_drain_assembly) : ""),
   "Laminar Flow": (p) => (isFaucetCat(p) ? yesNo(attr(p).laminar_flow) : ""),
   "Plating Material": (p) => (isFaucetCat(p) ? platingMaterial(p) : ""),
@@ -549,7 +581,12 @@ export const EXACT_RULES: Record<string, (p: Product) => RuleValue> = {
     return out;
   },
   "Commercial Warranty": (p) => (attr(p).commercial_warranty ? "Yes" : ""),
-  "Commercial Warranty Length": (p) => String(attr(p).commercial_warranty ?? ""),
+  // The PIM's field holds either a length ("1Year") or a plain Yes: a Yes is no
+  // length (Wayfair's list is 30 Days … Lifetime), so it says nothing here.
+  "Commercial Warranty Length": (p) => {
+    const v = String(attr(p).commercial_warranty ?? "").trim();
+    return /^(yes|no)$/i.test(v) ? "" : v;
+  },
   "Made to Order": (p) => (isSinkCat(p) || isFaucetCat(p) || isAccessory(p) ? "No" : ""),
   "Personalization or Monogramming": (p) => (isSinkCat(p) || isFaucetCat(p) || isAccessory(p) ? "No" : ""),
   "Hazardous Material / Dangerous Goods": (p) => (isSinkCat(p) || isFaucetCat(p) || isAccessory(p) ? "No" : ""),

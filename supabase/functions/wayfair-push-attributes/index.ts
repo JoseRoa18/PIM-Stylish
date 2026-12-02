@@ -14,6 +14,12 @@
 //   4. Returns a diff (current vs new). Unless dryRun, runs the mutation
 //      (validateOnly=true by default — Wayfair validates without changing).
 //
+// Wayfair TAKES a request (it answers with a request id) and judges it
+// afterwards, in about two seconds — and ONE refused attribute blocks the
+// whole request. The request id says nothing about the outcome: read it with
+// wayfair-push-content { statusRequestId }. `titles` (attribute id → title of
+// what was sent) lets a reader name the attribute a problem is about.
+//
 // Request body: {
 //   sku: string,
 //   validateOnly?: boolean=true,  // passed to the Wayfair mutation
@@ -26,6 +32,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { isExcluded, excludedMessage } from "../_shared/exclusions.ts";
 import {
+  DNA_WHEN_PIECE_INCLUDED,
   FINISH_ALIAS,
   type Product,
   type RuleCtx,
@@ -185,19 +192,22 @@ Deno.serve(async (req) => {
     // Wayfair's list of every question of the class, blank on the item or not:
     // read where the PIM's word and Wayfair's may be two forms of one answer.
     const answers = new Map<string, string[]>();
+    // The questions whose list is CLOSED: Wayfair takes no word of our own there
+    // ("Custom entries are not allowed for this field").
+    const closed = new Map<string, string[]>();
     const classNotes: string[] = [];
     if (item.class?.classId) {
       const qr = await call(
         `query questions($request: GetProductAdditionQuestionsRequest!) {
           productAddition { questions(request: $request) {
-            id displayName answerType possibleAnswers { value }
-            childQuestions { id displayName answerType possibleAnswers { value } }
+            id displayName answerType isCustomEligible possibleAnswers { value }
+            childQuestions { id displayName answerType isCustomEligible possibleAnswers { value } }
           } }
         }`,
         { request: { classId: Number(item.class.classId), marketContext: { locale: "en-US", country: "UNITED_STATES", brand: "WAYFAIR" } } },
       );
       if (qr.errors) classNotes.push(`class questions unavailable: ${qr.errors[0]?.message ?? "error"}`);
-      type Q = { id: string; displayName: string; answerType: string | null; possibleAnswers?: { value: string }[]; childQuestions?: Q[] };
+      type Q = { id: string; displayName: string; answerType: string | null; isCustomEligible?: boolean | null; possibleAnswers?: { value: string }[]; childQuestions?: Q[] };
       const flat: Q[] = [];
       for (const q of (qr.data?.productAddition?.questions ?? []) as Q[]) { flat.push(q); for (const c of q.childQuestions ?? []) flat.push(c); }
       // Safety: question ids must be the same numbering as the item's attributeIds.
@@ -207,7 +217,10 @@ Deno.serve(async (req) => {
       else {
         let added = 0;
         for (const q of flat) {
-          if (numeric(q) && q.possibleAnswers?.length) answers.set(q.displayName, q.possibleAnswers.map((a) => a.value));
+          if (numeric(q) && q.possibleAnswers?.length) {
+            answers.set(q.displayName, q.possibleAnswers.map((a) => a.value));
+            if (q.isCustomEligible === false) closed.set(q.displayName, q.possibleAnswers.map((a) => a.value));
+          }
           if (!q.answerType || !numeric(q) || byTitle.has(q.displayName)) continue;
           if (!ruleForTitle(q.displayName)) continue;
           byTitle.set(q.displayName, { attributeId: String(q.id), current: [] });
@@ -227,6 +240,10 @@ Deno.serve(async (req) => {
     const unmapped: Record<string, string[]> = {};
     // Case-insensitive; Wayfair spells Centre/Center per locale on the same item.
     const canon = (v: string) => v.trim().toLowerCase().replace(/\bcentre\b/g, "center");
+    // The same word in Wayfair's two spellings: its lists are read in US English,
+    // its Canadian listings hold "Grey", "Moulded", "Colour".
+    const plain = (v: string) => canon(v).replace(/grey/g, "gray").replace(/mould/g, "mold").replace(/colour/g, "color").replace(/aluminium/g, "aluminum").replace(/fibre/g, "fiber");
+    const isDna = (v: string) => /^(does not apply|unavailable)$/i.test(v.trim());
     // Numbers compare within 0.01 (Wayfair stores two decimals: 6.81 vs 6.8125).
     const eq = (a: string, b: string) => {
       if (canon(a) === canon(b)) return true;
@@ -237,6 +254,19 @@ Deno.serve(async (req) => {
       const A = [...new Set(a.map(canon))].sort();
       const B = [...new Set(b.map(canon))].sort();
       return A.length === B.length && A.every((x, i) => x === B[i]);
+    };
+    // A CLOSED list, on any attribute: a word it lacks is refused, and one
+    // refused attribute blocks the whole request — the "Warranty Included" that
+    // Wayfair's Warranty list stopped having blocked every spec push from
+    // 2026-11-22 (78 pushes, none applied, each logged as pushed). Such a word is
+    // said and never sent; the rest of the push goes. A word the listing already
+    // holds stands, and so does "Does Not Apply". Judged on the value as it
+    // would travel, after the finish and shape wordings.
+    const offList = (title: string, values: string[], current: string[]): string | null => {
+      const shut = closed.get(title);
+      if (!shut) return null;
+      const bad = values.filter((v) => !isDna(v) && !shut.some((o) => plain(o) === plain(v)) && !current.some((c) => plain(c) === plain(v)));
+      return bad.length ? `"${bad.join(", ")}" is not in Wayfair's list (${shut.slice(0, 8).join(", ")}${shut.length > 8 ? "…" : ""})` : null;
     };
     const ctx: RuleCtx = ruleContext(byTitle.keys());
     for (const [title, wf] of byTitle) {
@@ -276,6 +306,8 @@ Deno.serve(async (req) => {
       // Multi-value attributes (Mounting / Installation, Pieces Included,
       // Durability…): compare as sets, send the whole set.
       if (values.length > 1) {
+        const refused = offList(title, values, wf.current);
+        if (refused) { skipped[title] = refused; continue; }
         const changed = !sameSet(wf.current, values);
         diff[title] = { current: wf.current.length ? wf.current : null, new: values.join(" | "), changed };
         updates.push({ attributeId: wf.attributeId, value: values });
@@ -318,9 +350,24 @@ Deno.serve(async (req) => {
         skipped[title] = `Wayfair value is more specific ("${wf.current[0]}")`;
         continue;
       }
+      const refused = offList(title, [value], wf.current);
+      if (refused) { skipped[title] = refused; continue; }
       const changed = !(wf.current.length === 1 && eq(wf.current[0], value));
       diff[title] = { current: wf.current.length ? wf.current : null, new: value, changed };
       updates.push({ attributeId: wf.attributeId, value: [value] });
+    }
+    // Wayfair's rule on the pieces a sink comes with (DNA_WHEN_PIECE_INCLUDED):
+    // judged against the Pieces Included the listing will hold — the one sent,
+    // else the one it has. The shared rule already answers so from the PIM's own
+    // list; this covers a listing whose Pieces Included the push leaves as it is.
+    const piecesAttr = byTitle.get("Pieces Included");
+    const pieces = (updates.find((u) => u.attributeId === piecesAttr?.attributeId)?.value ?? piecesAttr?.current ?? []).map(canon);
+    for (const [title, piece] of Object.entries(DNA_WHEN_PIECE_INCLUDED)) {
+      const wf = byTitle.get(title);
+      const sent = wf ? updates.find((u) => u.attributeId === wf.attributeId) : undefined;
+      if (!wf || !sent || !pieces.includes(canon(piece)) || (sent.value.length === 1 && isDna(sent.value[0]))) continue;
+      sent.value = ["Does Not Apply"];
+      diff[title] = { current: wf.current.length ? wf.current : null, new: "Does Not Apply", changed: !(wf.current.length === 1 && eq(wf.current[0], "Does Not Apply")) };
     }
     if (updates.length === 0) {
       return json({
@@ -346,6 +393,8 @@ Deno.serve(async (req) => {
       skipped,
       unmapped,
       notes: classNotes,
+      // attribute id → title of everything sent: a problem Wayfair reports names its attribute by id.
+      titles: Object.fromEntries(updates.map((u) => [u.attributeId, [...byTitle].find(([, v]) => v.attributeId === u.attributeId)?.[0] ?? ""])),
       ...(lists ? { lists } : {}),
     };
 

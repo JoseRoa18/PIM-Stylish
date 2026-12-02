@@ -66,7 +66,7 @@ export default function WayfairAuditCard({ defaultTarget = 'CAN_CA' }) {
     cancelRef.current = false;
     const { supplier, market } = TARGETS[target];
     const targets = diffRows.map((r) => r.sku);
-    const state = { busy: true, done: 0, total: targets.length, ok: 0, failed: [], startedAt: Date.now() };
+    const state = { busy: true, done: 0, total: targets.length, ok: 0, waiting: 0, failed: [], startedAt: Date.now() };
     setPush({ ...state });
     const task = startTask(`Wayfair spec push · ${n} SKUs`, { detail: `Product 0 of ${n}…` });
 
@@ -75,8 +75,11 @@ export default function WayfairAuditCard({ defaultTarget = 'CAN_CA' }) {
       while (cursor < targets.length && !cancelRef.current) {
         const sku = targets[cursor++];
         try {
-          await pushWayfairAttributes(sku, { validateOnly: false, supplier, market });
-          state.ok += 1;
+          // The push answers once Wayfair has judged the request: a blocked one
+          // throws with Wayfair's reasons, one it has not answered yet is told apart.
+          const r = await pushWayfairAttributes(sku, { validateOnly: false, supplier, market });
+          if (r?.outcome?.state === 'applied') state.ok += 1;
+          else state.waiting += 1;
         } catch (err) {
           state.failed.push({ sku, message: err.message });
         }
@@ -89,8 +92,8 @@ export default function WayfairAuditCard({ defaultTarget = 'CAN_CA' }) {
     state.busy = false;
     setPush({ ...state, failed: [...state.failed] });
     if (cancelRef.current && state.done < state.total) task.cancel();
-    else if (state.failed.length) task.fail(`${state.ok} pushed, ${state.failed.length} failed`);
-    else task.finish(`${state.ok} pushed`);
+    else if (state.failed.length) task.fail(`Wayfair applied ${state.ok}, ${state.failed.length} not applied`);
+    else task.finish(`Wayfair applied ${state.ok}${state.waiting ? ` · ${state.waiting} still processing` : ''}`);
   }
 
   async function startAudit() {
@@ -323,8 +326,9 @@ export default function WayfairAuditCard({ defaultTarget = 'CAN_CA' }) {
             <span className="ml-auto inline-flex items-center gap-3">
               {push && !push.busy && (
                 <span role="status" className="text-body-sm text-on-surface animate-banner-in">
-                  Pushed {push.ok}/{push.total}
-                  {push.failed.length > 0 && <span className="text-error"> · {push.failed.length} failed</span>}
+                  Wayfair applied {push.ok}/{push.total}
+                  {push.waiting > 0 && <span className="text-on-surface-variant"> · {push.waiting} still processing</span>}
+                  {push.failed.length > 0 && <span className="text-error"> · {push.failed.length} not applied</span>}
                 </span>
               )}
               {push?.busy ? (
@@ -353,6 +357,7 @@ export default function WayfairAuditCard({ defaultTarget = 'CAN_CA' }) {
               )}
             </span>
           </div>
+          <PushFailures push={push} />
           <ul className="divide-y divide-outline-variant max-h-[26rem] overflow-y-auto scrollbar-slim" data-lenis-prevent>
             {snapFiltered.length === 0 && (
               <li className="px-6 py-4 text-body-sm text-on-surface-variant">
@@ -420,8 +425,9 @@ export default function WayfairAuditCard({ defaultTarget = 'CAN_CA' }) {
               <span className="ml-auto inline-flex items-center gap-3">
                 {push && !push.busy && (
                   <span role="status" className="text-body-sm text-on-surface animate-banner-in">
-                    Pushed {push.ok}/{push.total}
-                    {push.failed.length > 0 && <span className="text-error"> · {push.failed.length} failed</span>}
+                    Wayfair applied {push.ok}/{push.total}
+                    {push.waiting > 0 && <span className="text-on-surface-variant"> · {push.waiting} still processing</span>}
+                    {push.failed.length > 0 && <span className="text-error"> · {push.failed.length} not applied</span>}
                   </span>
                 )}
                 {push?.busy ? (
@@ -448,6 +454,8 @@ export default function WayfairAuditCard({ defaultTarget = 'CAN_CA' }) {
               </span>
             )}
           </div>
+
+          <PushFailures push={push} />
 
           {/* Progress bar */}
           {run.busy && (
@@ -493,6 +501,26 @@ export default function WayfairAuditCard({ defaultTarget = 'CAN_CA' }) {
   );
 }
 
+// Why Wayfair did not apply some of a bulk push: each product with Wayfair's
+// own reasons (a blocked request applies nothing, so these still differ).
+function PushFailures({ push }) {
+  if (!push || push.busy || push.failed.length === 0) return null;
+  return (
+    <div role="alert" className="border-t border-outline-variant px-6 py-3 bg-error-container/40">
+      <p className="text-body-sm text-on-surface font-medium">
+        Wayfair did not apply {push.failed.length} of {push.total}. Nothing changed on those listings:
+      </p>
+      <ul className="mt-1.5 space-y-1 max-h-48 overflow-y-auto scrollbar-slim text-body-sm text-on-surface" data-lenis-prevent>
+        {push.failed.map((f) => (
+          <li key={f.sku} className="break-words">
+            <span className="font-mono">{f.sku}</span> — {f.message}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 // Value-level diff for ONE SKU: a live dry-run against Wayfair (fresh, ~1-2s)
 // showing what Wayfair has now vs what the PIM will push — with the fix
 // button right there.
@@ -517,9 +545,10 @@ function DiffDetailDialog({ sku, supplier, market, onClose }) {
     // One call: the stripe moves until Wayfair answers.
     const task = startTask(`Wayfair specs · ${sku}`, { detail: 'Pushing the spec attributes…' });
     try {
-      await pushWayfairAttributes(sku, { validateOnly: false, supplier, market });
-      task.finish('Sent to Wayfair');
-      setPushState('ok');
+      const r = await pushWayfairAttributes(sku, { validateOnly: false, supplier, market });
+      const applied = r?.outcome?.state === 'applied';
+      task.finish(applied ? 'Wayfair applied it' : 'Sent — Wayfair has not answered yet');
+      setPushState(applied ? 'ok' : 'waiting');
     } catch (err) {
       task.fail(err.message ?? 'Push failed');
       setPushState(err.message ?? 'Push failed');
@@ -570,7 +599,11 @@ function DiffDetailDialog({ sku, supplier, market, onClose }) {
             {changes.length > 0 && (
               pushState === 'ok' ? (
                 <span role="status" className="inline-flex items-center gap-1.5 text-body-sm text-on-surface animate-banner-in">
-                  <CheckCircle2 className="w-4 h-4 text-success" /> Pushed from PIM
+                  <CheckCircle2 className="w-4 h-4 text-success" /> Applied by Wayfair
+                </span>
+              ) : pushState === 'waiting' ? (
+                <span role="status" className="text-body-sm text-on-surface-variant animate-banner-in">
+                  Sent — Wayfair has not answered yet
                 </span>
               ) : pushState === 'busy' ? (
                 <span className="inline-flex items-center gap-2 text-body-sm text-on-surface-variant">
@@ -578,7 +611,7 @@ function DiffDetailDialog({ sku, supplier, market, onClose }) {
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-2">
-                  {typeof pushState === 'string' && pushState !== 'ok' && pushState !== 'busy' && (
+                  {typeof pushState === 'string' && pushState !== 'ok' && pushState !== 'busy' && pushState !== 'waiting' && (
                     <span role="alert" className="text-body-sm text-error">{pushState}</span>
                   )}
                   <button

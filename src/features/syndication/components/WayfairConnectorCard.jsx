@@ -37,7 +37,10 @@ export default function WayfairConnectorCard() {
         supplier,
         market: market === 'CA_FR' ? 'CA' : market, // attrs are language-neutral
       });
-      task.finish(validateOnly ? 'Validated' : 'Sent to Wayfair');
+      const answered = data?.outcome?.state === 'applied';
+      task.finish(validateOnly
+        ? (answered ? 'Wayfair would take it: no problems' : 'Sent to validate — Wayfair has not answered yet')
+        : (answered ? 'Wayfair applied it' : 'Sent — Wayfair has not answered yet'));
       setAttrs(data);
     } catch (err) {
       task.fail(err);
@@ -148,7 +151,11 @@ export default function WayfairConnectorCard() {
             <div role="status" className="rounded-lg border border-outline-variant text-body-sm">
               <div className="px-3 py-2 border-b border-outline-variant text-on-surface">
                 {attrs.updates} attributes mapped · {attrs.changedCount} would change
-                {attrs.mutation?.requestId && <span className="text-on-surface-variant"> · validated (request {attrs.mutation.requestId.slice(0, 8)}…)</span>}
+                {attrs.mutation?.requestId && (
+                  <span className={attrs.outcome?.state === 'applied' ? 'text-success' : 'text-on-surface-variant'} title={`Wayfair request ${attrs.mutation.requestId}`}>
+                    {' · '}{attrs.outcome?.state === 'applied' ? 'Wayfair would take it: no problems' : 'sent to validate, Wayfair has not answered yet'}
+                  </span>
+                )}
                 {attrs.mutation?.error && <span className="text-error"> · {attrs.mutation.error}</span>}
               </div>
               {attrs.changedCount > 0 && (
