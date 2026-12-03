@@ -148,25 +148,29 @@ function ownWarehouse(stock) {
 }
 
 /**
- * What is on order for a stock row (user, 2026-11-11: "llega el…"): the units
- * of Odoo's open purchase orders not received yet and the next date Odoo
- * expects them — { qty, date, day ("Nov 27"), late } — or null when nothing
- * is on order. `late`: the date is already past in Odoo. It is the date of
- * the purchase, which lands in the vendor's warehouse of that country first.
+ * What is on its way to a stock row's own warehouse, and when (user,
+ * 2026-12-03: "lo de la PO no nos importa, pero sí el scheduled date"): the
+ * units of Odoo's transfers still to do from a vendor's warehouse into ours
+ * (Irene-CAN, Bonnie-CAN… → CBG; Irene-USA, Elina-USA… → ATL) and the day the
+ * next one is scheduled for — { qty, date, day ("Dec 31"), late } — or null
+ * when nothing is on its way. `late`: the day is already past in Odoo. A
+ * product Odoo assembles in the warehouse takes its main piece's (the bowl of
+ * a sink): inventory-pull works that out. A purchase order gives no date: it
+ * lands in the vendor's warehouse first.
  */
-export function onOrder(stock) {
+export function inTransit(stock) {
   const [, w] = ownWarehouse(stock);
   const date = w?.expected ?? stock?.eta ?? null;
   if (!date) return null;
   const day = /^\d{4}-\d{2}-\d{2}$/.test(date)
     ? new Date(`${date}T12:00:00`).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
     : String(date);
-  return { qty: w?.on_order ?? null, date, day, late: w?.late === true };
+  return { qty: w?.in_transit ?? null, date, day, late: w?.late === true };
 }
 
-/** "arrives Nov 27" · "was due Oct 17" · '' (nothing on order). */
+/** "arrives Dec 31" · "was due Oct 17" · '' (nothing on its way). */
 export function arrivalText(stock) {
-  const o = onOrder(stock);
+  const o = inTransit(stock);
   if (!o) return '';
   return o.late ? `was due ${o.day}` : `arrives ${o.day}`;
 }
@@ -178,8 +182,8 @@ export function describeStock(stock, market) {
   const where = `Odoo · ${code ?? STOCK_WAREHOUSES[market] ?? market}`;
   // Odoo's own sum: free finished units + what can be built from components.
   const how = w?.free != null && w?.buildable ? ` (${w.free} free + ${w.buildable} buildable)` : '';
-  const o = onOrder(stock);
-  const coming = o ? ` · ${o.qty != null ? `${o.qty} on order, ` : ''}${o.late ? `was due ${o.day} (late in Odoo)` : `expected ${o.day}`}` : '';
+  const o = inTransit(stock);
+  const coming = o ? ` · ${o.qty != null ? `${o.qty} in transit, ` : ''}${o.late ? `was due ${o.day} (late in Odoo)` : `expected ${o.day}`}` : '';
   return `${where} · available for use ${stock.available}${how}, on hand ${stock.on_hand}${coming} · synced ${stockAge(stock.synced_at)}`;
 }
 

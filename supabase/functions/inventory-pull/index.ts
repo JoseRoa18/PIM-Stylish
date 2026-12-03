@@ -18,10 +18,24 @@
 // ShipStation Inventory and Canada from the "Stylish Inventory" Excel (daily
 // email / Settings upload): both are gone.
 //
-// `eta` (user, 2026-11-11: "llega el…"): the next date Odoo expects units of the
-// product, from the open purchase order lines of the market's company (ordered,
-// not received yet); `warehouses[code]` keeps `on_order`, `expected` and `late`
-// (the date is already past). Nothing on order → no date.
+// `eta` = the day the product's units reach the market's OWN warehouse (user,
+// 2026-12-03, showing Odoo's Moves History with its "CBG Incoming SKU" filter
+// and To Do: "Es de ahí, lo de la PO no nos importa, pero sí el scheduled
+// date"): the Scheduled Date of the transfers still to do INTO the warehouse
+// from a vendor's warehouse of ours (Irene-CAN, Bonnie-CAN, Elina-USA… → CBG /
+// ATL) — the container on its way. `warehouses[code]` keeps `in_transit` (the
+// units of those transfers), `expected` (that day, Eastern) and `late` (the
+// day is already past in Odoo). Nothing on its way → no date. Two answers of
+// his the same day: what Amazon sends back (AMZ-CAN → CBG, "Removal") does
+// NOT count, though that filter shows it; and a product Odoo ASSEMBLES in the
+// warehouse (S-401 = the bowl A401 + its box + strainers…; 174 of the 358)
+// takes the date and units of its MAIN PIECE — the bowl, or the sink itself —
+// since what travels is the piece, not the SKU we sell: boxes, grids,
+// strainers and accessories give no date. Until that day the date was the
+// purchase order's Expected Arrival, which is when the order lands in the
+// VENDOR's warehouse of that country, not in ours: a purchase order gives no
+// date any more. Its units not received yet stay in `on_order` (the EOS
+// ScoreCard's "under 70 days" counts read them).
 //
 // One row per PIM product Odoo has: `available` = Available for Use (whole
 // units, never below 0), `on_hand` = Quantity On Hand, `warehouses` =
@@ -90,8 +104,16 @@ type Report = Record<string, unknown> & { ok: boolean; market: string; label: st
 type Warehouse = { id: number; code: string; name: string; company: string; companyId: number };
 type OdooRow = { id: number; default_code: string; qty_available: number; finished_free_qty: number; max_buildable_qty: number; available_for_use: number; incoming_qty: number };
 type Stock = { on_hand: number; free: number; buildable: number; available: number; incoming: number; spellings: string[]; ids: number[] };
-// What is on order for a product: the units not received yet and the next date Odoo expects them.
-type OnOrder = { qty: number; date: string; late: boolean };
+// What is on its way to the market's warehouse for a product: the units of the
+// transfers still to do and the next day Odoo has them scheduled for.
+type InTransit = { qty: number; date: string; late: boolean };
+// Units on their way and the day they are scheduled for.
+type Arrival = { day: string; qty: number };
+// A main piece of an assembled product, and how many of it one unit takes.
+type Piece = { product: number; per: number };
+// What both markets' arrival read needs, read once a pull: the vendors'
+// warehouses (by Odoo id, with their names) and the main pieces of a product.
+type Incoming = { vendors: Map<number, string>; piecesOf: (productId: number, companyId: number) => Piece[] };
 // What Amazon holds of a product (FBA), by Odoo's count of that warehouse.
 type Held = { on_hand: number; available: number };
 
@@ -206,36 +228,167 @@ async function readStock(odoo: Odoo, warehouse: Warehouse, companies: number[], 
   return stock;
 }
 
-// What is on order for the market (user, 2026-11-11: "llega el…"): the open
-// purchase order lines of the market's company — units ordered and not
-// received yet — and the next date Odoo expects them (the line's Expected
-// Arrival). The orders land in the vendors' own warehouses of that country
-// (Irene-CAN, Elina-USA…), not in CBG / ATL, so the date is when the purchase
-// is expected, not when the units can be sold. A date already past means the
-// order is late in Odoo: the latest of those is kept and marked late.
-async function readOnOrder(odoo: Odoo, companyId: number, companies: number[], stock: Map<string, Stock>): Promise<Map<string, OnOrder>> {
+// The Eastern day of one of Odoo's instants ("2027-01-04 16:47:26", UTC).
+const easternDay = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Toronto" });
+function dayOf(utc: unknown): string | null {
+  const d = new Date(`${String(utc ?? "").trim().replace(" ", "T")}Z`);
+  return Number.isNaN(d.getTime()) ? null : easternDay.format(d);
+}
+
+// What the arrival read of both markets needs, read once a pull.
+//
+// The vendors' warehouses are the ones Odoo's purchase orders are received
+// in (Irene-CAN / -USA, Bonnie-CAN / -USA, Elina-CAN / -USA that day): what a
+// vendor made waits there and travels to ours on a transfer. Found from the
+// purchase orders themselves, so a new vendor's warehouse needs no change
+// here; the Amazon (FBA), Open Box and Walmart warehouses receive none.
+//
+// The main piece(s) of a product Odoo assembles (user, 2026-12-03: "La pieza
+// principal" — the bowl, or the sink itself; boxes, grids, strainers and
+// accessories give no date): the components of its bill of materials that
+// are of the product's OWN Odoo category. S-401 and S-401G ← A401; S-613W and
+// S-613WK ← S-613; P-200-2 ← two P-200; a faucet + tap combo ← both faucets.
+// Read that day: 174 of the PIM's 358 products have a bill of materials, 153
+// with one such piece, 17 with several, and 4 with none (the Azuni C133L /
+// C136L / C234L / C236L, whose bill lists no bowl: only the SKU itself counts
+// for them). The bill is the first by Odoo's own order that is of the
+// product (or of every variant) and of the market's company (or of none).
+async function readIncoming(odoo: Odoo, companies: number[]): Promise<Incoming> {
+  const context = { allowed_company_ids: companies };
+  const received = await odoo("purchase.order", "read_group", [[["state", "in", ["purchase", "done"]]], ["id:count"], ["picking_type_id"]], { lazy: false, context }) as { picking_type_id: [number, string] | false }[];
+  const typeIds = [...new Set(received.map((g) => (g.picking_type_id ? g.picking_type_id[0] : 0)).filter(Boolean))];
+  const types = typeIds.length
+    ? await odoo("stock.picking.type", "read", [typeIds, ["warehouse_id"]], { context: { ...context, active_test: false } }) as { warehouse_id: [number, string] | false }[]
+    : [];
+  const vendors = new Map<number, string>();
+  for (const t of types) if (t.warehouse_id) vendors.set(t.warehouse_id[0], t.warehouse_id[1]);
+  if (!vendors.size) throw new Error("Odoo shows no warehouse that purchase orders are received in.");
+
+  const boms = await odoo("mrp.bom", "search_read", [[["active", "=", true]]], { fields: ["product_tmpl_id", "product_id", "company_id", "product_qty"], order: "sequence, product_id, id", limit: 20000, context }) as
+    { id: number; product_tmpl_id: [number, string]; product_id: [number, string] | false; company_id: [number, string] | false; product_qty: number }[];
+  if (!boms.length) return { vendors, piecesOf: () => [] };
+  const lines = await odoo("mrp.bom.line", "search_read", [[["bom_id", "in", boms.map((b) => b.id)]]], { fields: ["bom_id", "product_id", "product_qty"], limit: 50000, context }) as
+    { bom_id: [number, string]; product_id: [number, string]; product_qty: number }[];
+  const products = await odoo("product.product", "search_read", [["|", ["id", "in", [...new Set(lines.map((l) => l.product_id[0]))]], ["product_tmpl_id", "in", [...new Set(boms.map((b) => b.product_tmpl_id[0]))]]]],
+    { fields: ["product_tmpl_id", "categ_id"], limit: 50000, context: { ...context, active_test: false } }) as { id: number; product_tmpl_id: [number, string]; categ_id: [number, string] | false }[];
+  const info = new Map(products.map((p) => [p.id, { tmpl: p.product_tmpl_id[0], categ: p.categ_id ? p.categ_id[0] : 0 }]));
+  const linesOf = new Map<number, Piece[]>();
+  for (const l of lines) {
+    const list = linesOf.get(l.bom_id[0]) ?? [];
+    list.push({ product: l.product_id[0], per: num(l.product_qty) });
+    linesOf.set(l.bom_id[0], list);
+  }
+  const bomsOf = new Map<number, typeof boms>();
+  for (const b of boms) {
+    const list = bomsOf.get(b.product_tmpl_id[0]) ?? [];
+    list.push(b);
+    bomsOf.set(b.product_tmpl_id[0], list);
+  }
+  const piecesOf = (productId: number, companyId: number): Piece[] => {
+    const p = info.get(productId);
+    if (!p) return [];
+    const bom = (bomsOf.get(p.tmpl) ?? []).find((b) => (!b.product_id || b.product_id[0] === productId) && (!b.company_id || b.company_id[0] === companyId));
+    if (!bom) return [];
+    const makes = num(bom.product_qty) || 1;
+    return (linesOf.get(bom.id) ?? [])
+      .filter((l) => l.product !== productId && l.per > 0 && p.categ !== 0 && info.get(l.product)?.categ === p.categ)
+      .map((l) => ({ product: l.product, per: l.per / makes }));
+  };
+  return { vendors, piecesOf };
+}
+
+// What is on its way to the market's warehouse, and when (user, 2026-12-03:
+// "Es de ahí, lo de la PO no nos importa, pero sí el scheduled date" — Odoo's
+// Moves History with the saved filter "CBG Incoming SKU" and To Do): the lines
+// of the transfers still to do whose destination is a location of the
+// warehouse and whose source is a location of a VENDOR's warehouse — Irene-CAN
+// / Bonnie-CAN / Elina-CAN → CBG, Irene-USA / Elina-USA → ATL: the container
+// on its way. That filter says it by name (To contains "CBG", From contains
+// "can") and so also shows what Amazon sends back (AMZ-CAN → CBG, one unit a
+// "Removal"): asked, he left those out ("No cuentan"). The day is the
+// transfer's Scheduled Date, in Eastern time; the units are the lines' own
+// (what the screen shows: the units already set apart for the transfer).
+//
+// A product takes the lines of its own SKU and, when Odoo assembles it, those
+// of its main piece (`piecesOf`), each unit of the piece divided by how many
+// one product takes — a piece that is itself assembled (S-613 ← its bowl)
+// takes its own piece's the same way. With SEVERAL main pieces (a faucet +
+// tap combo) the product comes when every piece that is on its way has come
+// (the latest of their days) and as many as the scarcest of them. Two
+// products made from one piece (S-401, S-401G) each show that piece's units.
+//
+// A day already past means the transfer is late in Odoo: the latest of those
+// is kept and marked late. A receipt from a vendor or a customer's return is
+// no such transfer.
+async function readInTransit(odoo: Odoo, warehouse: Warehouse, incoming: Incoming, companies: number[], stock: Map<string, Stock>): Promise<Map<string, InTransit>> {
+  const from = [...incoming.vendors.keys()].filter((id) => id !== warehouse.id);
+  if (!from.length) return new Map();
+  const lines = await odoo("stock.move.line", "search_read", [[
+    ["location_dest_id.warehouse_id", "=", warehouse.id], ["location_dest_id.usage", "=", "internal"],
+    ["location_id.warehouse_id", "in", from], ["location_id.usage", "=", "internal"],
+    ["state", "not in", ["done", "draft", "cancel"]],
+  ]], { fields: ["product_id", "quantity", "scheduled_date"], limit: 20000, context: { allowed_company_ids: companies } }) as { product_id: [number, string] | false; quantity: number; scheduled_date: string | false }[];
+  const own = new Map<number, Arrival[]>();
+  for (const l of lines) {
+    const day = l.scheduled_date ? dayOf(l.scheduled_date) : null;
+    const qty = num(l.quantity);
+    if (!l.product_id || !day || !(qty > 0)) continue;
+    const list = own.get(l.product_id[0]) ?? [];
+    list.push({ day, qty });
+    own.set(l.product_id[0], list);
+  }
+  const today = easternDay.format(new Date());
+  // The day a list of arrivals is given: the next one from today, else the
+  // latest one already past (late).
+  const pick = (list: Arrival[]) => {
+    const days = list.map((a) => a.day).sort();
+    const next = days.find((d) => d >= today);
+    return { qty: list.reduce((a, x) => a + x.qty, 0), date: next ?? days[days.length - 1], late: !next };
+  };
+  const arrivals = (productId: number, seen: Set<number>): Arrival[] => {
+    // A piece met again on its own way down is not counted twice.
+    if (seen.has(productId)) return [];
+    const mine = own.get(productId) ?? [];
+    if (seen.size >= 4) return mine;
+    const deeper = new Set(seen).add(productId);
+    const pieces = incoming.piecesOf(productId, warehouse.companyId)
+      .map((p) => arrivals(p.product, deeper).map((a) => ({ day: a.day, qty: a.qty / p.per })))
+      .filter((list) => list.length > 0);
+    if (pieces.length === 0) return mine;
+    if (pieces.length === 1) return [...mine, ...pieces[0]];
+    const each = pieces.map(pick);
+    return [...mine, { day: each.map((e) => e.date).sort().pop() as string, qty: Math.min(...each.map((e) => e.qty)) }];
+  };
+  const out = new Map<string, InTransit>();
+  for (const [sku, s] of stock) {
+    const list = s.ids.flatMap((id) => arrivals(id, new Set()));
+    if (!list.length) continue;
+    const coming = pick(list);
+    const qty = Math.floor(coming.qty + 1e-9);
+    // Under one whole unit (one piece of a set of two) nothing arrives.
+    if (qty >= 1) out.set(sku, { qty, date: coming.date, late: coming.late });
+  }
+  return out;
+}
+
+// The units of the market's open purchase orders not received yet, by SKU —
+// ordered from the vendor and still to land in the vendor's own warehouse of
+// that country (Irene-CAN, Elina-USA…). Units only: a purchase order gives no
+// arrival date (see readInTransit).
+async function readOnOrder(odoo: Odoo, companyId: number, companies: number[], stock: Map<string, Stock>): Promise<Map<string, number>> {
   const skuOf = new Map<number, string>();
   for (const [sku, s] of stock) for (const id of s.ids) skuOf.set(id, sku);
   const lines = await odoo("purchase.order.line", "search_read", [[["order_id.state", "=", "purchase"], ["order_id.company_id", "=", companyId], ["product_id", "in", [...skuOf.keys()]]]],
-    { fields: ["product_id", "product_qty", "qty_received", "date_planned"], limit: 20000, context: { allowed_company_ids: companies } }) as { product_id: [number, string]; product_qty: number; qty_received: number; date_planned: string | false }[];
-  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Toronto" }).format(new Date());
-  const open = new Map<string, { qty: number; dates: string[] }>();
+    { fields: ["product_id", "product_qty", "qty_received"], limit: 20000, context: { allowed_company_ids: companies } }) as { product_id: [number, string]; product_qty: number; qty_received: number }[];
+  const open = new Map<string, number>();
   for (const l of lines) {
     const left = num(l.product_qty) - num(l.qty_received);
     const sku = skuOf.get(l.product_id?.[0]);
     if (!sku || left <= 0) continue;
-    const o = open.get(sku) ?? { qty: 0, dates: [] };
-    o.qty += left;
-    if (l.date_planned) o.dates.push(String(l.date_planned).slice(0, 10));
-    open.set(sku, o);
+    open.set(sku, (open.get(sku) ?? 0) + left);
   }
-  const out = new Map<string, OnOrder>();
-  for (const [sku, o] of open) {
-    if (!o.dates.length) continue;
-    const dates = [...o.dates].sort();
-    const next = dates.find((d) => d >= today);
-    out.set(sku, { qty: Math.round(o.qty), date: next ?? dates[dates.length - 1], late: !next });
-  }
+  const out = new Map<string, number>();
+  for (const [sku, qty] of open) if (Math.round(qty) > 0) out.set(sku, Math.round(qty));
   return out;
 }
 
@@ -265,7 +418,7 @@ async function readFba(odoo: Odoo, fba: Warehouse, companies: number[], stock: M
   return out;
 }
 
-async function pullMarket(market: string, odoo: Odoo, warehouse: Warehouse, fba: Warehouse | null, companies: number[], skus: string[], supabase: Client, dryRun: boolean): Promise<Report> {
+async function pullMarket(market: string, odoo: Odoo, warehouse: Warehouse, fba: Warehouse | null, incoming: Incoming | string, companies: number[], skus: string[], supabase: Client, dryRun: boolean): Promise<Report> {
   const base = {
     market, label: MARKETS[market].label, place: `Odoo warehouse ${warehouse.code}`, source: SOURCE,
     warehouse: warehouse.code, warehouseName: warehouse.name, company: warehouse.company, field: FIELD,
@@ -274,9 +427,18 @@ async function pullMarket(market: string, odoo: Odoo, warehouse: Warehouse, fba:
   const stock = await readStock(odoo, warehouse, companies, skus);
   if (stock.size === 0) return { ok: false, ...base, error: `Odoo returned none of the PIM's products for the warehouse ${warehouse.code}; nothing changed.` };
 
-  // The purchase orders are an extra: when they cannot be read the stock
-  // still goes in, without dates.
-  let onOrder = new Map<string, OnOrder>();
+  // What is on its way and what is on order are extras: when one cannot be
+  // read the stock still goes in, without it.
+  let inTransit = new Map<string, InTransit>();
+  let inTransitError: string | null = typeof incoming === "string" ? incoming : null;
+  if (typeof incoming !== "string") {
+    try {
+      inTransit = await readInTransit(odoo, warehouse, incoming, companies, stock);
+    } catch (err) {
+      inTransitError = (err as Error).message;
+    }
+  }
+  let onOrder = new Map<string, number>();
   let onOrderError: string | null = null;
   try {
     onOrder = await readOnOrder(odoo, warehouse.companyId, companies, stock);
@@ -300,11 +462,16 @@ async function pullMarket(market: string, odoo: Odoo, warehouse: Warehouse, fba:
     // Whole units that can be sold: never a fraction, never below 0.
     const available = Math.max(0, Math.floor(s.available + 1e-9));
     const onHand = Math.round(s.on_hand);
-    const coming = onOrder.get(sku) ?? null;
+    const coming = inTransit.get(sku) ?? null;
+    const ordered = onOrder.get(sku) ?? 0;
     return {
       market, sku, on_hand: onHand, available,
       warehouses: {
-        [warehouse.code]: { on_hand: onHand, available, free: Math.round(s.free), buildable: Math.round(s.buildable), incoming: Math.round(s.incoming), ...(coming ? { on_order: coming.qty, expected: coming.date, late: coming.late } : {}) },
+        [warehouse.code]: {
+          on_hand: onHand, available, free: Math.round(s.free), buildable: Math.round(s.buildable), incoming: Math.round(s.incoming),
+          ...(ordered ? { on_order: ordered } : {}),
+          ...(coming ? { in_transit: coming.qty, expected: coming.date, late: coming.late } : {}),
+        },
         ...(fba && held ? { [fba.code]: { ...(held.get(sku) ?? { on_hand: 0, available: 0 }), fba: true } } : {}),
       },
       source: "odoo", source_sku: s.spellings.join(", "), eta: coming?.date ?? null, dropped_at: null, synced_at: syncedAt,
@@ -317,8 +484,13 @@ async function pullMarket(market: string, odoo: Odoo, warehouse: Warehouse, fba:
     units: upserts.reduce((a, u) => a + u.available, 0),
     notInOdoo: skus.filter((s) => !stock.has(s)).sort(),
     duplicates: [...stock].filter(([, s]) => s.spellings.length > 1).map(([sku]) => sku).sort(),
+    // On its way to this warehouse (what gives a product its arrival day), and
+    // on order from the vendors (units only).
+    inTransit: inTransit.size,
+    inTransitLate: [...inTransit.values()].filter((o) => o.late).length,
+    ...(typeof incoming !== "string" ? { inTransitFrom: [...incoming.vendors].filter(([id]) => id !== warehouse.id).map(([, name]) => name).sort() } : {}),
+    ...(inTransitError ? { inTransitError } : {}),
     onOrder: onOrder.size,
-    onOrderLate: [...onOrder.values()].filter((o) => o.late).length,
     ...(onOrderError ? { onOrderError } : {}),
     // What Amazon holds (FBA), apart from the numbers above.
     ...(fba && held ? { fba: { warehouse: fba.code, warehouseName: fba.name, products: [...held.values()].filter((h) => h.available > 0).length, units: [...held.values()].reduce((a, h) => a + h.available, 0) } } : {}),
@@ -437,11 +609,23 @@ Deno.serve(async (req) => {
     }
     if (skus.length === 0) return json({ ok: false, step: "products", error: "The PIM has no products." }, 500);
 
+    // What the arrival days need (the vendors' warehouses, the main pieces of
+    // the assembled products) is an extra, read once for every market: when
+    // it cannot be read the stock still goes in, without arrival days.
+    let incoming: Incoming | string = "Odoo is not reachable.";
+    if (!down && odoo) {
+      try {
+        incoming = await readIncoming(odoo, companies);
+      } catch (err) {
+        incoming = (err as Error).message;
+      }
+    }
+
     const reports: Record<string, Report> = {};
     for (const m of markets) {
       if (down || !odoo) { reports[m] = failed(m, down ?? "Odoo is not reachable."); continue; }
       try {
-        reports[m] = await pullMarket(m, odoo, warehouses[MARKETS[m].warehouse], warehouses[MARKETS[m].fba] ?? null, companies, skus, supabase, dryRun);
+        reports[m] = await pullMarket(m, odoo, warehouses[MARKETS[m].warehouse], warehouses[MARKETS[m].fba] ?? null, incoming, companies, skus, supabase, dryRun);
       } catch (err) {
         reports[m] = failed(m, (err as Error).message);
       }

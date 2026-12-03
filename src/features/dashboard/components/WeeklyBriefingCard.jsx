@@ -146,7 +146,7 @@ function StockTable({ label, low, total, items }) {
               {low && <th scope="col" className={`${TH} w-14 sm:w-16`}>In stock</th>}
               {low && <th scope="col" className={`${TH} w-16 sm:w-20`}>Lasts</th>}
               {!low && <th scope="col" className={`${TH} w-20`}>Sold 90 d</th>}
-              <th scope="col" className={`${TH} w-24 hidden sm:table-cell`}>On order</th>
+              <th scope="col" className={`${TH} w-24 hidden sm:table-cell`}>In transit</th>
               <th scope="col" className={`${TH} w-24 sm:w-28`}>Arrives</th>
             </tr>
           </thead>
@@ -165,7 +165,10 @@ function StockTable({ label, low, total, items }) {
                 {low && <td className={TD}>{item.available}</td>}
                 {low && <td className={TD}>{count(item.lasts_days, 'day')}</td>}
                 {!low && <td className={TD}>{item.units_90}</td>}
-                <td className={`${TD} hidden sm:table-cell`}>{item.on_order ?? <span className="text-on-surface-variant">—</span>}</td>
+                {/* The units on their way to the warehouse. A briefing built
+                    before 2026-12-03 carried the purchase orders' units
+                    (`on_order`), which are not shown under this title. */}
+                <td className={`${TD} hidden sm:table-cell`}>{item.in_transit ?? <span className="text-on-surface-variant">—</span>}</td>
                 <td className="py-1.5 text-right"><Arrival item={item} /></td>
               </tr>
             ))}

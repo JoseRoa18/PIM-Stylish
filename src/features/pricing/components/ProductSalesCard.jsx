@@ -1,11 +1,11 @@
 import { useEffect, useId, useState } from 'react';
-import { STOCK_MARKETS, onOrder, stockAge } from '@/features/pricing/api/inventory';
+import { STOCK_MARKETS, inTransit, stockAge } from '@/features/pricing/api/inventory';
 import { getSalesFor, daysOfStock, daysOfStockText, salesChannels } from '@/features/pricing/api/sales';
 
 // Sales and stock of one product, per market (user, 2026-11-11: "unidades de
 // 30 y 90 días en la página del producto, y días de inventario"): what Odoo
 // sold in the last 30 and 90 days, by marketplace, next to the stock, what is
-// on order and how long the stock lasts at that pace. Read-only: Odoo's
+// on its way to the warehouse and how long the stock lasts at that pace. Read-only: Odoo's
 // numbers, cached by odoo-sales-pull (sales) and inventory-pull (stock).
 const units = (n) => (Number.isInteger(Number(n)) ? String(n) : Number(n).toFixed(1));
 
@@ -20,7 +20,7 @@ function Stat({ label, value, tone }) {
 
 function Market({ market, stock, sales }) {
   const label = STOCK_MARKETS[market];
-  const coming = onOrder(stock);
+  const coming = inTransit(stock);
   const channels = salesChannels(sales);
   const days = daysOfStock(stock, sales);
   const out = stock && stock.available <= 0;
@@ -35,7 +35,7 @@ function Market({ market, stock, sales }) {
       </dl>
       {coming && (
         <p className="mt-3 text-body-sm text-on-surface-variant">
-          {coming.qty != null ? `${coming.qty} on order · ` : ''}
+          {coming.qty != null ? `${coming.qty} in transit · ` : ''}
           {coming.late
             ? <span className="text-error">was due {coming.day} — late in Odoo</span>
             : <>expected {coming.day}</>}

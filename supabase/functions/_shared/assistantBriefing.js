@@ -49,12 +49,14 @@ export async function buildBriefing(ctx) {
     for (const row of stock.filter((r) => r.market === market && selling(r.sku))) {
       const units90 = Number(sold.get(`${market}|${row.sku}`)?.units_90 ?? 0);
       if (!(units90 > 0)) continue;
-      const order = Object.values(row.warehouses ?? {}).find((w) => w && (w.on_order || w.expected)) ?? {};
+      // What is on its way to our warehouse (never Amazon's FBA entry): its
+      // units, and whether the day Odoo has it scheduled for is already past.
+      const coming = Object.values(row.warehouses ?? {}).find((w) => w && w.fba !== true && w.expected) ?? {};
       const line = {
         sku: row.sku,
         model: product.get(row.sku).model_name,
         units_90: units90,
-        ...(row.eta ? { arrives: row.eta, ...(order.late ? { late: true } : {}), ...(order.on_order ? { on_order: order.on_order } : {}) } : {}),
+        ...(row.eta ? { arrives: row.eta, ...(coming.late ? { late: true } : {}), ...(coming.in_transit ? { in_transit: coming.in_transit } : {}) } : {}),
       };
       if (Number(row.available) <= 0) out.push(line);
       else {

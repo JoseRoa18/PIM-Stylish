@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import FilterDropdown from '@/features/products/components/FilterDropdown';
 import ObsoleteBadge from '@/features/products/components/ObsoleteBadge';
-import { getStockFor, refreshInventory, describeInventoryPull, describeStock, stockAge, arrivalText, onOrder } from '@/features/pricing/api/inventory';
+import { getStockFor, refreshInventory, describeInventoryPull, describeStock, stockAge, arrivalText, inTransit } from '@/features/pricing/api/inventory';
 import { getSalesFor } from '@/features/pricing/api/sales';
 // Icon DATA (vanilla lucide) for MorphIcon — it animates the strokes between
 // the two shapes instead of swapping elements.
@@ -1506,7 +1506,7 @@ function NewPromotionForm({ onClose, onCreated, kind = 'monthly' }) {
         if (!active) return;
         const zero = { key: stockKey };
         for (const m of stockMarkets) zero[m] = (marketSkus[m] ?? []).filter((s) => stock[m]?.[s] && Number(stock[m][s].available) <= 0);
-        // when Odoo expects more of each ("arrives Nov 27"), where units are on order
+        // when more of each reaches the warehouse ("arrives Dec 31"), where units are on their way
         zero.arrival = Object.fromEntries(stockMarkets.map((m) => [m, Object.fromEntries(zero[m].map((s) => [s, arrivalText(stock[m][s])]))]));
         setZeroStock(zero);
       }).catch(() => {});
@@ -2567,7 +2567,7 @@ function PromotionCard({ promo, canEdit, confirm, onChanged, open = false, onTog
               regular: (r) => mapBySku?.[r.sku]?.[stylishEvent ? msrpKey : mapKey],
               stock: (r) => stockOf(r)?.available,
               // Odoo's date as it is stored (YYYY-MM-DD): it sorts as a word
-              eta: (r) => onOrder(stockOf(r))?.date,
+              eta: (r) => inTransit(stockOf(r))?.date,
               sold: (r) => (salesByMarket ? salesOf(r)?.units_90 ?? 0 : null),
             };
             const costSort = sort?.key.startsWith('cost:') ? sort.key.slice(5) : null;
@@ -2825,7 +2825,7 @@ function PromotionCard({ promo, canEdit, confirm, onChanged, open = false, onTog
                           <SortTh sortKey="promo" sort={sort} onSort={onSort} title={stylishEvent ? "The price the store shows during the event: the MSRP with the event's discount" : undefined}>Promo<br />{stylishEvent ? 'MSRP' : 'MAP'}</SortTh>
                           <SortTh sortKey="regular" sort={sort} onSort={onSort}>Regular<br />{stylishEvent ? 'MSRP' : 'MAP'}</SortTh>
                           <SortTh sortKey="stock" sort={sort} onSort={onSort} title={market === 'ca' ? 'Units available for use in Canada (Odoo, warehouse CBG)' : 'Units available for use in the USA (Odoo, warehouse ATL)'}>Stock</SortTh>
-                          <SortTh sortKey="eta" sort={sort} onSort={onSort} title={`When Odoo expects the next purchase order of the product in ${market === 'ca' ? 'Canada' : 'the USA'} (its Expected Arrival)`}>ETA</SortTh>
+                          <SortTh sortKey="eta" sort={sort} onSort={onSort} title={`When the product's next units reach our warehouse in ${market === 'ca' ? 'Canada' : 'the USA'}: the Scheduled Date of the transfer on its way to ${market === 'ca' ? 'CBG' : 'ATL'} in Odoo`}>ETA</SortTh>
                           <SortTh sortKey="sold" sort={sort} onSort={onSort} title={`Units sold in ${market === 'ca' ? 'Canada' : 'the USA'} in the last 90 days, every marketplace (Odoo)`}>Sold<br />90 d</SortTh>
                           {costKeys.map((k) => {
                             const m = costMeta(k);
@@ -2896,17 +2896,19 @@ function PromotionCard({ promo, canEdit, confirm, onChanged, open = false, onTog
                                 );
                               })()}
                               {(() => {
-                                // When Odoo expects more: the day of the next
-                                // open purchase order. A day already past in
-                                // Odoo keeps its date and says it is late (a
-                                // mark and words, not a colour alone).
-                                const o = onOrder(stockOf(r));
+                                // When more reaches the warehouse: the day the
+                                // next transfer on its way is scheduled for in
+                                // Odoo (user, 2026-12-03 — not the purchase
+                                // order's date). A day already past in Odoo
+                                // keeps its date and says it is late (a mark
+                                // and words, not a colour alone).
+                                const o = inTransit(stockOf(r));
                                 if (!o) {
                                   return (
-                                    <td className="px-1.5 last:pr-3 py-2 text-right text-on-surface-variant/60" title={stockOf(r) ? 'Nothing on order in Odoo' : undefined}>—</td>
+                                    <td className="px-1.5 last:pr-3 py-2 text-right text-on-surface-variant/60" title={stockOf(r) ? 'Nothing on its way to the warehouse in Odoo' : undefined}>—</td>
                                   );
                                 }
-                                const units = o.qty != null ? `${o.qty} on order · ` : '';
+                                const units = o.qty != null ? `${o.qty} in transit · ` : '';
                                 return (
                                   <td
                                     className="px-1.5 last:pr-3 py-2 text-right text-on-surface-variant tabular-nums whitespace-nowrap"
