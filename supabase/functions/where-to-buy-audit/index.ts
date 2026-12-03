@@ -939,8 +939,15 @@ interface PageRead {
 interface Outcome { kind: Kind; via?: Method; status?: number | null; note?: string | null; finalUrl?: string | null; jobId?: string; page?: PageRead | null; priceBlind?: boolean; fromService?: boolean; title?: string; soldOut?: string; down?: boolean; refused?: boolean }
 
 const METHOD_LABEL: Record<Method, string> = { direct: "Direct", brightdata: "Bright Data", scraperapi: "ScraperAPI", scraper: "Bright Data scraper" };
+// ScraperAPI works on a page for up to 70 seconds before it gives up (a 500,
+// not charged), and charges a request "cancelled from your side before giving
+// us enough time to finish" (its documentation; its own code templates wait
+// 75 s: "cancelling earlier still bills the request"). The check waited
+// exactly 70 s until 2026-12-02, so a page that took the whole time could be
+// cut a moment early — paid for, and counted as no answer.
+const SCRAPERAPI_WAIT_MS = 75000;
 // Time an attempt may take, so a call never starts one it cannot finish.
-const METHOD_MS: Record<Method, number> = { direct: 14000, brightdata: 67000, scraperapi: 72000, scraper: 35000 };
+const METHOD_MS: Record<Method, number> = { direct: 14000, brightdata: 67000, scraperapi: SCRAPERAPI_WAIT_MS + 2000, scraper: 35000 };
 
 const pageTitle = (html: string) => decode((html.match(/<title[^>]*>([^<]*)/i)?.[1] ?? "").replace(/\s+/g, " ").trim());
 // An address as the services accept it: spaces and non-ASCII letters
@@ -1018,6 +1025,19 @@ const brightData = { inFlight: 0, coolUntil: 0, limited: 0 };
 const BD_MAX_IN_FLIGHT = 20;
 const RONA_SERVICE_MS = 25000; // Rona's item service answers in ~8 s through the unlocker
 const RATE_LIMIT_RE = /rate limit/i;
+// What the unlocker said about a page it did not deliver: its sentence with
+// its code, "Page block detected [page_block]" (x-brd-error and
+// x-brd-error-code, or x-brd-err-code for an error of the proxy level). The
+// sentence can change with the request; the code is what Bright Data's
+// documentation and support go by (user, 2026-12-02, after a day spent telling
+// a disabled account from a store's block: "Sí, haz las dos primeras").
+function brdSaid(sentence: string | null | undefined, code: string | null | undefined): string | null {
+  const s = (sentence ?? "").trim();
+  const c = (code ?? "").trim();
+  if (s && c && !s.includes(c)) return `${s} [${c}]`;
+  return s || (c ? `[${c}]` : null);
+}
+const brdSaidIn = (h: Record<string, string> | undefined): string | null => brdSaid(h?.["x-brd-error"], h?.["x-brd-error-code"] ?? h?.["x-brd-err-code"]);
 // Amazon shows a product as unavailable to a visitor whose delivery place it
 // is not sold to: K-151S, a kitchen faucet, read "Currently unavailable. We
 // don't know when or if this item will be back in stock." — no price, no buy
@@ -1140,39 +1160,71 @@ async function unlocked(row: DueRow, code: number | null, body: string, said: st
 //     Bright Data says to wait (its rate limit, or its brake on a site that
 //     keeps failing: "auto-throttled due to low success rate"), no second one.
 //   - No reading: a miss like any other, tried again in ten minutes the first
-//     RONA_QUICK_RETRIES times (patchFor). After them the link's PAGE is asked
-//     for too, to be collected — the way a page that is really gone (404) is
-//     still found — and the service once more when that brings no page
-//     (collectLater). The request that waits a minute for the page is not
-//     used for Rona any more: a failed one took 20–60 s and fed that brake.
+//     RONA_QUICK_RETRIES times (patchFor), then by the usual rule. The link's
+//     PAGE is not asked for: no service opens it, every try is one more
+//     failure on rona.ca, and Bright Data brakes a site whose requests keep
+//     failing (under 70% by its documentation — the service answers about
+//     75%). So a link whose article Rona no longer has is not found Broken
+//     this way: it shows as a link that keeps missing (where_to_buy_misses).
+//   - Bright Data's word to wait is a HOLD, never a miss (the audit of the
+//     first day: counted as misses, a brake of half an hour would have used up
+//     every link's retries and left Rona unread until the next pass). Its
+//     brake on the site ("auto-throttled … 10/min", sr_rate_limit) stops every
+//     request to Rona for RONA_HOLD_MS, in this call and the next ones of the
+//     same instance; that, like its account rate limit, puts the link off five
+//     minutes with its miss counter as it was.
+//   - The service's requests take their turn among the 20 at a time like any
+//     page's (they wait for a free one, and for the rate limit's pause).
 const RONA_ALONE_MS = 50000; // what a link may spend on the service
 const RONA_HEDGE_MS = 18000;
 const RONA_RETRY_PAUSE_MS = 3000;
 const RONA_QUICK_RETRIES = 2;
-type RonaAnswer = { body: string } | { stop: "limited" | "throttled" } | null;
-/** One request of an address of the item service (null: no body in `ms`, or stopped; `stop`: Bright Data said to wait). */
-async function ronaAsk(url: string, ms: number, stop: AbortSignal): Promise<RonaAnswer> {
-  if (Date.now() < brightData.coolUntil) return { stop: "limited" };
+const RONA_HOLD_MS = 120000;
+let ronaHoldUntil = 0;
+const RONA_WAIT_NOTE = { throttled: "Bright Data's brake on rona.ca [sr_rate_limit]", limited: "Bright Data's rate limit", busy: "no free place among the requests in flight" };
+type RonaStop = "limited" | "throttled" | "busy";
+type RonaAnswer = { body: string } | { stop: RonaStop } | null;
+/**
+ * One request of an address of the item service, over by `stopAt` (null: no
+ * body, or stopped; `stop`: Bright Data said to wait). `why` takes what was
+ * said when no body came, for the link's note.
+ */
+async function ronaAsk(url: string, stopAt: number, stop: AbortSignal, why: (reason: string) => void): Promise<RonaAnswer> {
+  // A free place among the requests in flight, and the rate limit's pause over, as for any page (brightDataNow).
+  while (Date.now() < ronaHoldUntil || brightData.inFlight >= BD_MAX_IN_FLIGHT || Date.now() < brightData.coolUntil) {
+    if (stop.aborted) return null;
+    if (Date.now() < ronaHoldUntil) return { stop: "throttled" };
+    if (Date.now() + 8000 > stopAt) return { stop: Date.now() < brightData.coolUntil ? "limited" : "busy" };
+    await new Promise((ok) => setTimeout(ok, 500));
+  }
+  if (stop.aborted) return null;
   brightData.inFlight += 1;
   try {
     const r = await fetch("https://api.brightdata.com/request", {
       method: "POST",
       headers: { Authorization: `Bearer ${BRIGHTDATA_API_TOKEN}`, "Content-Type": "application/json" },
       body: JSON.stringify({ zone: BRIGHTDATA_ZONE, url, format: "json" }),
-      signal: AbortSignal.any([AbortSignal.timeout(ms), stop]),
+      signal: AbortSignal.any([AbortSignal.timeout(Math.max(1000, stopAt - Date.now())), stop]),
     });
-    if (r.status === 429) { await r.body?.cancel().catch(() => {}); brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; return { stop: "limited" }; }
-    if (!r.ok) { await r.body?.cancel().catch(() => {}); return null; }
+    if (r.status === 429) { await r.body?.cancel().catch(() => {}); brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; why("HTTP 429 from the service"); return { stop: "limited" }; }
+    if (!r.ok) { await r.body?.cancel().catch(() => {}); why(`HTTP ${r.status} from the service`); return null; }
     const j = await r.json() as { status_code?: number; headers?: Record<string, string>; body?: unknown };
     const said = j.headers?.["x-brd-error"] ?? "";
-    if (RATE_LIMIT_RE.test(said)) { brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; return { stop: "limited" }; }
-    if (j.status_code === 429 || j.headers?.["x-brd-error-code"] === "sr_rate_limit" || /throttl/i.test(said)) return { stop: "throttled" };
+    if (RATE_LIMIT_RE.test(said)) { brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; why(brdSaidIn(j.headers) ?? "rate limit"); return { stop: "limited" }; }
+    if (j.status_code === 429 || j.headers?.["x-brd-error-code"] === "sr_rate_limit" || /throttl/i.test(said)) { ronaHoldUntil = Date.now() + RONA_HOLD_MS; why(brdSaidIn(j.headers) ?? "HTTP 429"); return { stop: "throttled" }; }
     const body = typeof j.body === "string" ? j.body : j.body ? JSON.stringify(j.body) : "";
-    return j.status_code === 200 && body ? { body } : null;
-  } catch { return null; /* no answer in time */ } finally { brightData.inFlight -= 1; }
+    if (j.status_code === 200 && body) return { body };
+    why(brdSaidIn(j.headers) ?? `HTTP ${j.status_code ?? "?"}, no answer`);
+    return null;
+  } catch (e) {
+    // Stopped because the other route gave nothing: not a reason of its own.
+    if ((e as Error).name === "TimeoutError") why("no answer in time");
+    else if (!stop.aborted) why((e as Error).message.slice(0, 60));
+    return null;
+  } finally { brightData.inFlight -= 1; }
 }
 /** One address asked twice at most (see above): the first body `accept` takes, Bright Data's word to wait, or null. */
-function ronaHedged(url: string, accept: (body: string) => boolean, stopAt: number, stop: AbortSignal): Promise<RonaAnswer> {
+function ronaHedged(url: string, accept: (body: string) => boolean, stopAt: number, stop: AbortSignal, why: (reason: string) => void): Promise<RonaAnswer> {
   return new Promise<RonaAnswer>((settle) => {
     let started = 0, pending = 0, done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1182,12 +1234,13 @@ function ronaHedged(url: string, accept: (body: string) => boolean, stopAt: numb
       const left = stopAt - Date.now();
       if (started >= 2 || stop.aborted || left < 8000) { if (!pending) finish(null); return; }
       started += 1; pending += 1;
-      ronaAsk(url, left, stop).then((a) => {
+      ronaAsk(url, stopAt, stop, why).then((a) => {
         pending -= 1;
         // A body is the service's answer, good or not: asking again would bring the same one.
         if (a && "body" in a) {
           let good = false;
           try { good = accept(a.body); } catch { /* a body the readers do not understand */ }
+          if (!good) why("an answer that is not the product's");
           return finish(good ? a : null);
         }
         if (a && "stop" in a) return finish(a);
@@ -1203,10 +1256,12 @@ function ronaHedged(url: string, accept: (body: string) => boolean, stopAt: numb
 }
 /**
  * A Rona link read from Rona's item service: an OK outcome with the reading a
- * page gives, `later` when Bright Data's rate limit says to wait, or null (not
- * a Rona product address, no time left, or no reading this time).
+ * page gives, `later` when Bright Data says to wait (its rate limit, or its
+ * brake on the site), or null (not a Rona product address, no time left, or
+ * no reading this time). `why` takes what each route said when it gave
+ * nothing ("record: …", "price: …").
  */
-async function ronaByService(row: DueRow, deadline: number): Promise<Outcome | null> {
+async function ronaByService(row: DueRow, deadline: number, why: string[] = []): Promise<Outcome | null> {
   if (row.retailer !== "rona" || !BRIGHTDATA_API_TOKEN) return null;
   const info = ronaInfoFor(row.url);
   const price = ronaServiceFor(row.url);
@@ -1215,12 +1270,14 @@ async function ronaByService(row: DueRow, deadline: number): Promise<Outcome | n
   const stop = new AbortController();
   // A route that gave nothing ends the other one: the reading needs both.
   const both = (a: RonaAnswer): RonaAnswer => { if (!a || "stop" in a) stop.abort(); return a; };
+  const said = (route: string) => (reason: string) => { const line = `${route}: ${reason}`; if (!why.includes(line)) why.push(line); };
   const [record, offer] = await Promise.all([
-    ronaHedged(info, (body) => ronaServicePage(body, null, row.url) !== null, stopAt, stop.signal).then(both),
-    ronaHedged(price, (body) => ronaServiceRead(body) !== null, stopAt, stop.signal).then(both),
+    ronaHedged(info, (body) => ronaServicePage(body, null, row.url) !== null, stopAt, stop.signal, said("record")).then(both),
+    ronaHedged(price, (body) => ronaServiceRead(body) !== null, stopAt, stop.signal, said("price")).then(both),
   ]);
   stop.abort(); // a request that lost, if one is still out
-  if ((record && "stop" in record && record.stop === "limited") || (offer && "stop" in offer && offer.stop === "limited")) return { kind: "later", via: "brightdata" };
+  const wait = [record, offer].find((a): a is { stop: RonaStop } => Boolean(a) && "stop" in (a as object));
+  if (wait) return { kind: "later", via: "brightdata", note: RONA_WAIT_NOTE[wait.stop] };
   if (!record || !offer || !("body" in record) || !("body" in offer)) return null;
   const page = ronaServicePage(record.body, offer.body, row.url) as PageRead | null;
   return page ? { kind: "ok", via: "brightdata", status: 200, note: null, page, fromService: true } : null;
@@ -1244,7 +1301,7 @@ async function brightDataNow(row: DueRow, deadline: number): Promise<Outcome> {
     if (!r.ok) return { kind: "none", via: "brightdata", note: `HTTP ${r.status} from the service`, refused: r.status < 500 };
     const j = await r.json() as { status_code?: number; headers?: Record<string, string>; body?: string };
     if (RATE_LIMIT_RE.test(j.headers?.["x-brd-error"] ?? "")) { brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; return { kind: "later", via: "brightdata" }; }
-    return await unlocked(row, j.status_code ?? null, j.body ?? "", j.headers?.["x-brd-error"] ?? null, deadline);
+    return await unlocked(row, j.status_code ?? null, j.body ?? "", brdSaidIn(j.headers), deadline);
   } catch (e) {
     return { kind: "none", via: "brightdata", note: (e as Error).name === "TimeoutError" ? "no answer in 60 s" : (e as Error).message.slice(0, 80) };
   } finally { brightData.inFlight -= 1; }
@@ -1313,27 +1370,27 @@ async function collectLater(row: DueRow, deadline: number): Promise<Outcome> {
   const still: Outcome = !Number.isFinite(hours) || hours >= LATER_GIVEUP_HOURS
     ? { kind: "none", via: "brightdata", note: `no page in ${LATER_GIVEUP_HOURS} h` }
     : { kind: "waiting", via: "brightdata" };
-  // A page that never came, or came as a refusal: a Rona link is read from its
-  // item service once more (ronaByService — nothing for any other store). A
-  // page still coming keeps its short look: the service was asked before it.
-  const orService = async (o: Outcome): Promise<Outcome> => (o.kind === "none" ? (await ronaByService(row, deadline)) ?? o : o);
+  // Nothing else is asked here, whatever comes back: these calls run in the
+  // lanes that collect every store's pages, and a request that waits would
+  // hold one. A Rona row that still has a page on its way (asked for before
+  // the service was the only route) is read from the service at its next turn.
   try {
     const r = await fetch(laterApi(`get_result?response_id=${encodeURIComponent((row.job_id ?? "").slice(LATER_PREFIX.length))}`), {
       headers: { Authorization: `Bearer ${BRIGHTDATA_API_TOKEN}` },
       signal: AbortSignal.timeout(45000),
     });
-    if (r.status === 404) return await orService({ kind: "none", via: "brightdata", note: "the page asked for was not kept" });
-    if (r.status !== 200) { await r.body?.cancel().catch(() => {}); return await orService(still); }
+    if (r.status === 404) return { kind: "none", via: "brightdata", note: "the page asked for was not kept" };
+    if (r.status !== 200) { await r.body?.cancel().catch(() => {}); return still; }
     const body = await r.text();
-    const said = r.headers.get("x-brd-error");
+    const said = brdSaid(r.headers.get("x-brd-error"), r.headers.get("x-brd-error-code") ?? r.headers.get("x-brd-err-code"));
     const code = Number(r.headers.get("x-brd-status-code")) || null;
     // What the store or the unlocker refused comes as a small JSON, not a page.
     if (body.length < 2000 && body.trimStart().startsWith("{")) {
       let j: { status_code?: number; message?: string; error?: boolean } | null = null;
       try { j = JSON.parse(body); } catch { /* a short page after all */ }
-      if (j?.error) return await orService(await unlocked(row, Number(j.status_code) || code, "", said ?? j.message ?? null, deadline));
+      if (j?.error) return await unlocked(row, Number(j.status_code) || code, "", said ?? j.message ?? null, deadline);
     }
-    return await orService(await unlocked(row, code ?? 200, body, said, deadline));
+    return await unlocked(row, code ?? 200, body, said, deadline);
   } catch { return still; }
 }
 
@@ -1342,15 +1399,14 @@ async function collectLater(row: DueRow, deadline: number): Promise<Outcome> {
 // "first" (ask for it straight away, without the wait).
 async function viaBrightData(row: DueRow, deadline: number, later: LaterMode = "never"): Promise<Outcome> {
   if (!BRIGHTDATA_API_TOKEN) return { kind: "none", via: "brightdata", note: "not configured" };
-  // Rona is read from its item service (ronaByService). No reading is a miss,
-  // tried again soon the first times (patchFor); after them the page is asked
-  // for too, to be collected — never the request that waits for it.
+  // Rona is read from its item service (ronaByService): a reading, Bright
+  // Data's word to wait (the link is put off, no miss), or a miss, tried again
+  // soon the first times (patchFor). Its page is never asked for.
   if (row.retailer === "rona" && ronaServiceFor(row.url)) {
-    const read = await ronaByService(row, deadline);
+    const why: string[] = [];
+    const read = await ronaByService(row, deadline, why);
     if (read) return read;
-    const miss: Outcome = { kind: "none", via: "brightdata", note: "Rona's item service gave no reading" };
-    if (later === "never" || (row.fail_count ?? 0) < RONA_QUICK_RETRIES) return miss;
-    return (await askLater(row)) ?? miss;
+    return { kind: "none", via: "brightdata", note: `Rona's item service gave no reading${why.length ? ` — ${why.slice(0, 4).join("; ")}` : ""}` };
   }
   if (later === "first") {
     const asked = await askLater(row);
@@ -1434,22 +1490,26 @@ async function scraperBudgetFor(now: Date, renews: Date | null): Promise<Scraper
   });
   return budget;
 }
-async function viaScraperApi(row: DueRow): Promise<Outcome> {
+async function viaScraperApi(row: DueRow, deadline: number): Promise<Outcome> {
   const url = row.url;
   const opt = SCRAPERAPI_OPTIONS[row.retailer] ?? { params: "", credits: 10 };
   if (scraperApi.credits < opt.credits + 15) return { kind: "none", via: "scraperapi", note: SCRAPERAPI_KEY ? "no credits left this month" : "not configured" };
   if (scraperApi.credits - opt.credits < scraperApi.floor) return { kind: "none", via: "scraperapi", note: "ScraperAPI's share for today is used — waits for the next pass" };
-  while (scraperApi.inFlight >= SCRAPERAPI_MAX_IN_FLIGHT) await new Promise((ok) => setTimeout(ok, 500));
+  while (scraperApi.inFlight >= SCRAPERAPI_MAX_IN_FLIGHT) {
+    // A request must have its whole wait inside the call: one that cannot goes to the next call.
+    if (Date.now() + METHOD_MS.scraperapi > deadline) return { kind: "later", via: "scraperapi" };
+    await new Promise((ok) => setTimeout(ok, 500));
+  }
   scraperApi.inFlight += 1;
   scraperApi.credits -= opt.credits;
   try {
-    const r = await fetch(`https://api.scraperapi.com/?api_key=${SCRAPERAPI_KEY}&url=${encodeURIComponent(asUri(url))}${opt.params}`, { signal: AbortSignal.timeout(70000) });
+    const r = await fetch(`https://api.scraperapi.com/?api_key=${SCRAPERAPI_KEY}&url=${encodeURIComponent(asUri(url))}${opt.params}`, { signal: AbortSignal.timeout(SCRAPERAPI_WAIT_MS) });
     const body = await r.text();
     if (r.status === 404 || r.status === 410) return { kind: "broken", via: "scraperapi", status: r.status, note: `HTTP ${r.status}`, down: true };
     if (r.status >= 400) return { kind: "none", via: "scraperapi", status: r.status, note: r.status === 500 ? "could not open the page" : `HTTP ${r.status}` };
     return judgePage(r.status, body, row, "scraperapi");
   } catch (e) {
-    return { kind: "none", via: "scraperapi", note: (e as Error).name === "TimeoutError" ? "no answer in 70 s" : (e as Error).message.slice(0, 80) };
+    return { kind: "none", via: "scraperapi", note: (e as Error).name === "TimeoutError" ? `no answer in ${SCRAPERAPI_WAIT_MS / 1000} s` : (e as Error).message.slice(0, 80) };
   } finally { scraperApi.inFlight -= 1; }
 }
 
@@ -1669,7 +1729,7 @@ async function checkRow(row: DueRow, deadline: number, later: LaterMode = "never
         if (PRICE_BLIND.has(row.retailer)) o.priceBlind = true;
       }
     } else if (m === "brightdata") o = await viaBrightData(row, deadline, later);
-    else o = await viaScraperApi(row);
+    else o = await viaScraperApi(row, deadline);
     if (o.kind === "soft") { provisional ??= o; misses.push(`${METHOD_LABEL[m]}: ${o.note ?? "no product"}`); continue; }
     if (o.kind !== "none") return o;
     misses.push(`${METHOD_LABEL[m]}: ${o.note ?? "no answer"}`);
@@ -1880,8 +1940,9 @@ function readingFor(o: Judged, now: string): Partial<Reading> {
 // buybox — user, 2026-11-23). A copy that is not drawn (the backup route's
 // server page, a page caught before its buybox) cannot tell: it keeps what
 // the last read said, else a sold-out link would go back on the websites for
-// a pass and leave again at the next.
-const STOCK_ON_DRAWN_PAGE = new Set(["homedepot_us"]);
+// a pass and leave again at the next. Rona the same way: its item service's
+// answer may come without the stock, and that is no word that it has some.
+const STOCK_ON_DRAWN_PAGE = new Set(["homedepot_us", "rona"]);
 
 // What an outcome writes on the row.
 function patchFor(row: DueRow, o: Judged, now: string, stock: OwnStock = new Map()): Record<string, unknown> | null {
@@ -1942,7 +2003,8 @@ function patchFor(row: DueRow, o: Judged, now: string, stock: OwnStock = new Map
       }
       // Rona's item service misses about one read in ten and answers when
       // asked again (ronaByService): its first misses go again in 10 minutes.
-      if (row.retailer === "rona" && fails <= RONA_QUICK_RETRIES) {
+      // Only a link the service can be asked for (a product address).
+      if (row.retailer === "rona" && ronaServiceFor(row.url) && fails <= RONA_QUICK_RETRIES) {
         return {
           fail_count: fails, ...clearJob, next_check_at: at(10 * 60e3),
           ...(row.verdict === "pending" ? { note: `Not verified yet — ${o.note ?? "no answer"}`, checked_at: now } : {}),
@@ -2020,6 +2082,58 @@ async function siblingsOf(rows: DueRow[]): Promise<DueRow[]> {
     for (const r of found) if (!ids.has(r.id) && want.has(`${r.retailer}|${r.url}`)) { ids.add(r.id); out.push(r); }
   }
   return out;
+}
+
+// What the services said when a link got no answer, by store, for today and
+// yesterday (Eastern days): app_settings.where_to_buy_misses =
+//   { "<day>": { "<store>": { "<what was said>": addresses } } }
+// A miss on a link that stands OK or Broken writes no note on its row — only
+// its counter grows — so a cut showed as thousands of rows with a counter and
+// nothing that said why: on 2026-12-01 a disabled Bright Data account, and the
+// day before a store's block (Rona), each took hours to tell apart. With the
+// unlocker's code beside its sentence (brdSaid) one read of this key says it:
+// "Bright Data: HTTP 407, empty page" on every store is the account,
+// "Page block detected [page_block]" on one store is that store. Kept by a
+// read and a write at the end of a call that had misses; two calls ending in
+// the same second can lose a count, which a tally for the eye can afford. The
+// twelve most frequent answers of a store and day are kept.
+const MISSES_KEY = "where_to_buy_misses";
+const missReason = (part: string) => part.replace(/\s*\([^)]*\)/g, "").replace(/"[^"]*"/g, "").replace(/\s+/g, " ").trim().slice(0, 110) || "no answer";
+async function noteMisses(answers: Array<{ row: DueRow; o: Outcome }>) {
+  const add: Record<string, Record<string, number>> = {};
+  for (const { row, o } of answers) {
+    // A miss, or a link put off with a word of why (Bright Data's brake on a store: no miss, but worth seeing).
+    if (o.kind !== "none" && !(o.kind === "later" && o.note)) continue;
+    for (const part of String(o.note ?? "no answer").split(" · ")) {
+      // Rona's note lists what each route of its item service said ("… — record: …; price: …"): each on its own.
+      const routes = part.split(" — ")[1];
+      const said = routes && /^(record|price): /.test(routes) ? routes.split("; ").map((x) => `Rona's item service, ${x}`) : [part];
+      const store = (add[row.retailer] ??= {});
+      for (const one of said) {
+        const reason = missReason(one);
+        store[reason] = (store[reason] ?? 0) + 1;
+      }
+    }
+  }
+  if (!Object.keys(add).length) return;
+  try {
+    const today = eastern(new Date()).day;
+    const saved = (await rest<Array<{ value: Record<string, Record<string, Record<string, number>>> | null }>>(`app_settings?select=value&key=eq.${MISSES_KEY}`))[0]?.value ?? {};
+    const day: Record<string, Record<string, number>> = { ...(saved[today] ?? {}) };
+    for (const [store, reasons] of Object.entries(add)) {
+      const kept: Record<string, number> = { ...(day[store] ?? {}) };
+      for (const [reason, n] of Object.entries(reasons)) kept[reason] = (kept[reason] ?? 0) + n;
+      day[store] = Object.fromEntries(Object.entries(kept).sort((a, b) => b[1] - a[1]).slice(0, 12));
+    }
+    const yesterday = shiftDay(today, -1);
+    await rest("app_settings?on_conflict=key", {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify({ key: MISSES_KEY, value: { [today]: day, ...(saved[yesterday] ? { [yesterday]: saved[yesterday] } : {}) }, updated_at: new Date().toISOString() }),
+    });
+  } catch (e) {
+    console.warn(`[where-to-buy] the misses were not noted: ${(e as Error).message}`);
+  }
 }
 
 // `skus` checks those products' links now, due or not (`dueOnly`: only the
@@ -2174,6 +2288,8 @@ async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean;
     byKind[o.kind] = (byKind[o.kind] ?? 0) + 1;
     if (o.via && (o.kind === "ok" || o.kind === "broken")) byVia[o.via] = (byVia[o.via] ?? 0) + 1;
   }
+  // What was said for the links that got no answer, for the day's tally.
+  await noteMisses(answers);
   // A link that turned broken leaves its pages; one that answers again comes back.
   await enqueuePublish([...republish]);
   const published = !opts.skus?.length && Date.now() + 20000 < deadline ? await drainPublishQueue(deadline) : null;
