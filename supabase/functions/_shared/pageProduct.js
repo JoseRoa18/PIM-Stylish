@@ -42,7 +42,7 @@ import { readers as wayfair } from "./pageReaders/wayfair.js";
 import { readers as homeDepot } from "./pageReaders/homeDepot.js";
 import { readers as bestBuy } from "./pageReaders/bestBuy.js";
 import { readers as amazon } from "./pageReaders/amazon.js";
-import { readers as lowesRona, ronaServiceUrl as ronaUrlOf, ronaService } from "./pageReaders/lowesRona.js";
+import { readers as lowesRona, ronaServiceUrl as ronaUrlOf, ronaService, ronaInfoUrl, ronaInfo } from "./pageReaders/lowesRona.js";
 import { readers as walmart } from "./pageReaders/walmart.js";
 import { readers as beyond } from "./pageReaders/beyond.js";
 import { readers as dealers } from "./pageReaders/dealers.js";
@@ -227,6 +227,82 @@ export function withRonaService(read, body) {
     note: null, // the only note of such a reading is "the price was not read"
     source: "next-flight + item service",
   };
+}
+
+// ---------------------------------------------------------------- rona from its item service
+// Rona's product pages stopped opening through any service on 2026-11-30, and
+// its ITEM SERVICE kept answering. A Rona product address ends with the
+// article # that service wants ("…-white-p-205-2-332089748": all 329 addresses
+// the PIM held on 2026-12-02, each equal to the article the page itself had
+// named), and its two routes together say everything the page said: base-info
+// the model #, the GTIN, the reviews and the path of the product's own page;
+// availability the price, the regular price and the stock (pageReaders/
+// lowesRona.js). So the Where to Buy check reads a Rona link from them
+// (ronaByService) — the same reading a page gives, judged the same way.
+/** The article # a Rona product address ends with, or null. */
+export function ronaArticleOf(url) {
+  const m = String(url ?? "").match(/^https?:\/\/(?:www\.)?rona\.ca\/(?:en\/product|fr\/produit)\/[^?#]*-(\d{6,10})\/?(?:[?#].*)?$/i);
+  return m ? m[1] : null;
+}
+/** The availability route's address for a Rona product address (price and stock); null when the address names no article. */
+export function ronaServiceFor(url) {
+  const article = ronaArticleOf(url);
+  return article ? ronaUrlOf(article) : null;
+}
+/** The base-info route's address for a Rona product address (model, GTIN, reviews); null when the address names no article. */
+export function ronaInfoFor(url) {
+  const article = ronaArticleOf(url);
+  return article ? ronaInfoUrl(article) : null;
+}
+/** The availability route's answer on its own: { price, wasPrice, inStock } with a price a shopper can pay, or null. */
+export function ronaServiceRead(body) {
+  try {
+    const got = ronaService(body);
+    if (!got || !(got.price > 0 && got.price < 100000)) return null;
+    return {
+      price: got.price,
+      wasPrice: got.wasPrice !== null && got.wasPrice > got.price && got.wasPrice < 100000 ? got.wasPrice : null,
+      inStock: got.inStock,
+    };
+  } catch {
+    return null; // a body this does not understand is no answer
+  }
+}
+const ronaPath = (url) => {
+  try { return decodeURIComponent(new URL(url).pathname).replace(/\/+$/, "").toLowerCase(); } catch { return null; }
+};
+/**
+ * A Rona product read from its item service — what readProductPage gives for a
+ * page. `info` = the base-info route's body, `availability` = the availability
+ * route's (null: the product's record alone, without a price), `url` = the
+ * link's address. null unless the record is the product of the address's own
+ * article: the service then stands for the page the link opens, and for no
+ * other. Rona builds a page's address from the product's name and its
+ * article, so a product it renames gets another address: the reading then
+ * says so in its note (the link is still the article's; all 329 addresses the
+ * PIM held that day were the records' own), instead of the link going unread.
+ */
+export function ronaServicePage(info, availability, url) {
+  try {
+    const p = ronaInfo(info);
+    const path = ronaPath(url);
+    if (!p || !path || p.article !== ronaArticleOf(url)) return null;
+    const price = availability === null || availability === undefined ? null : ronaServiceRead(availability);
+    if (availability !== null && availability !== undefined && !price) return null;
+    const own = !p.paths.length || p.paths.some((x) => x.replace(/\/+$/, "").toLowerCase() === path);
+    // "0" reviews is the service's way of saying nobody reviewed it: no reading, as on a page that draws no rating.
+    const reviews = Number(p.reviewCount) > 0 ? reviewReading(p.rating, p.reviewCount) : null;
+    return clean({
+      canonical: p.paths.length ? `https://www.rona.ca${p.paths[0]}` : null,
+      ids: [p.model], gtins: p.gtin ? [p.gtin] : [], options: [],
+      price: price?.price ?? null, wasPrice: price?.wasPrice ?? null, currency: "CAD", inStock: price ? price.inStock : null,
+      itemId: p.article, source: "item service",
+      note: own ? null : "Rona has this product's page at another address now",
+      ...(reviews ?? {}),
+    });
+  } catch {
+    return null; // a record this does not understand reads as nothing
+  }
 }
 
 // ---------------------------------------------------------------- the SKU check

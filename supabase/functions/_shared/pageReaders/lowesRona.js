@@ -129,6 +129,40 @@ export function ronaService(body) {
   };
 }
 
+// The item service's other route — the product's own record (in the same API_ROUTES list of the page's
+// scripts; first asked on 2026-12-02, when Rona's product pages had stopped opening through any service):
+//   GET /v2/api/services/item/base-info?sku=<article #>&language=en&responseGroup=small
+//   → { itemNotFound, product: { modelId = "Model #" (our SKU), itemNumber = the article #, barcode = its
+//       GTIN, rating, reviewCount (strings; "0.0" and "0" = nobody reviewed it), isBuyable, isPublished
+//       ("Y" / "N"), pdURL = pdUrlEn and pdUrlFr = the path of its page, brand, description = its name … } }
+// Through the unlocker it answers like the availability route (8–59 s that day, one request in four
+// failing and answering when asked again). Checked on 30 products: the model was our SKU, the barcode
+// our UPC, the article and the page's path the link's own on every one; the rating and the count were
+// the page's of two days before or a review off (S-642WK 4.98 of 53 against 5.0 of 55).
+// isPublished and isBuyable are NOT the stock, and are not read: every product was buyable "Y", sold
+// out or not, and published "N" came on 7 products, all of them sold out for a while (A-801B / C / N,
+// A-802B, A-908, A-900RD, S-403G) whose PAGE the check had opened two days before, with its price and
+// its sold-out notice. The stock is the availability route's (it said sold out for the seven).
+// An article that does not exist answers 500 — no body through the unlocker, so it reads as no answer,
+// never as gone.
+export const ronaInfoUrl = (article) => `https://www.rona.ca/v2/api/services/item/base-info?sku=${encodeURIComponent(String(article))}&language=en&responseGroup=small`;
+/** That route's answer as { model, article, gtin, rating, reviewCount, paths }, or null when it does not describe a product. */
+export function ronaInfo(body) {
+  let j;
+  try { j = typeof body === 'string' ? JSON.parse(body) : body; } catch { return null; }
+  const p = j?.product;
+  if (!p || typeof p !== 'object' || Array.isArray(p) || j.itemNotFound === true) return null;
+  const model = typeof p.modelId === 'string' ? p.modelId.trim() : '';
+  const article = typeof p.itemNumber === 'string' || typeof p.itemNumber === 'number' ? String(p.itemNumber).trim() : '';
+  if (!model || !/^\d{6,10}$/.test(article)) return null;
+  return {
+    model, article,
+    gtin: typeof p.barcode === 'string' || typeof p.barcode === 'number' ? String(p.barcode).trim() : null,
+    rating: p.rating ?? null, reviewCount: p.reviewCount ?? null,
+    paths: uniq([p.pdURL, p.pdUrlEn, p.pdUrlFr].filter((x) => typeof x === 'string' && x.startsWith('/'))),
+  };
+}
+
 function readRona(page) {
   const html = String(page ?? '');
   const m = html.match(/<script[^>]*id=["']js-product-ddo["'][^>]*>([\s\S]*?)<\/script>/i);
