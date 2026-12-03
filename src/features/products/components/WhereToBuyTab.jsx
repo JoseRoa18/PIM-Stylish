@@ -8,7 +8,7 @@ import { LINK_STATUS as STATUS, isWrong, linkStatusKey, priceText } from '../lib
 import { leftText } from '../lib/readEstimate';
 import { PAGE_STORE_KEYS, readingCounts } from '@/features/pricing/lib/pageStores';
 import { linkReviews, reviewsText } from '@/features/dashboard/lib/whereToBuy';
-import { buyBoxLost, offersText } from '@/features/pricing/lib/buyBox';
+import { buyBoxLost, buyBoxPriceText, offersText } from '@/features/pricing/lib/buyBox';
 import { startTask } from '@/lib/taskProgress';
 
 // Product page → Where to Buy. The store links of the Stylish websites, owned
@@ -279,6 +279,10 @@ export default function WhereToBuyTab({ product }) {
                       // 2026-12-03). The link is fine; the offers are behind "See All
                       // Buying Options".
                       const boxLost = Boolean(saved && statusKey === 'ok' && buyBoxLost(check));
+                      // Its price is the offer's behind the button (the cheapest new one):
+                      // the row shows it where every other row shows the page's price (user,
+                      // the same day: "muestra Buy Box lost, pero no muestra el precio").
+                      const boxPrice = boxLost ? buyBoxPriceText(check.buy_box, check.currency ?? (r.market === 'us' ? 'USD' : 'CAD')) : '';
                       // The reason, who checked it and what the page showed sit
                       // behind the status (hover / screen reader), so every row
                       // keeps one line.
@@ -359,7 +363,7 @@ export default function WhereToBuyTab({ product }) {
                                 <span className={`inline-block px-1.5 py-0.5 rounded text-label-md font-semibold whitespace-nowrap ${status.cls}`}>{status.label}</span>
                                 {/* The price the page showed, under the status (its date and
                                     was-price are in the status' detail). */}
-                                {price && <span className={`mt-0.5 text-label-md tabular-nums ${check.in_stock === false ? 'text-on-surface-variant line-through' : 'text-on-surface-variant'}`} aria-hidden="true">{price}</span>}
+                                {(price || boxPrice) && <span className={`mt-0.5 text-label-md tabular-nums ${check.in_stock === false ? 'text-on-surface-variant line-through' : 'text-on-surface-variant'}`} aria-hidden="true">{price || boxPrice}</span>}
                                 {boxLost && <span className="mt-0.5 text-label-md font-medium text-on-surface whitespace-nowrap" aria-hidden="true">Buy Box lost</span>}
                                 {detail && <span className="sr-only">. {detail}</span>}
                               </span>

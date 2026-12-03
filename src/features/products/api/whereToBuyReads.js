@@ -15,6 +15,7 @@ import { supabase } from '@/lib/supabase';
 import { logActivity } from '@/features/activity/api/activityLog';
 import { startTask } from '@/lib/taskProgress';
 import { readingCounts } from '@/features/pricing/lib/pageStores';
+import { buyBoxLost, buyBoxPriceText } from '@/features/pricing/lib/buyBox';
 import { loadProductWhereToBuy } from './whereToBuy';
 import { LINK_STATUS, linkStatusKey, priceText } from '../lib/linkStatus';
 import { estimateMs, leftText, readShare } from '../lib/readEstimate';
@@ -69,8 +70,12 @@ function outcome(state, store, check, before) {
       : key === 'wrong' && check?.page_model ? ` (the page shows ${check.page_model})`
         : '';
     const same = before === key;
+    // Amazon without a featured offer: the link is OK, and the price is the offer's behind the button.
+    const lost = key === 'ok' && buyBoxLost(check);
+    const boxPrice = lost ? buyBoxPriceText(check.buy_box, check.currency ?? (store.market === 'us' ? 'USD' : 'CAD')) : '';
+    const box = lost ? ` · Buy Box lost${boxPrice ? ` · ${boxPrice} behind “See All Buying Options”` : ''}` : '';
     const was = before && !same && LINK_STATUS[before] ? ` — it was ${LINK_STATUS[before].label}` : '';
-    return { ok: true, text: `${store.label}: ${same ? 'still ' : ''}${LINK_STATUS[key].label}${why}${price ? ` · ${price}` : ''}${was}` };
+    return { ok: true, text: `${store.label}: ${same ? 'still ' : ''}${LINK_STATUS[key].label}${why}${price ? ` · ${price}` : ''}${box}${was}` };
   }
   if (state === 'sign') return { ok: false, text: `The ${store.label} page opened without the product. The link keeps its status: the PIM looks at it again before calling it broken.` };
   if (state === 'waiting') return { ok: false, text: `${store.label} is taking longer than usual. Its answer is read by itself within the half hour.` };

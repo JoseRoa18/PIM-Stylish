@@ -69,6 +69,22 @@ export function offerText(offer, currency) {
   ].filter(Boolean).join(' · ');
 }
 
+/** The offer that stands for a lost Buy Box where one price must be shown: the cheapest new one, else the cheapest. */
+export function buyBoxOffer(buyBox) {
+  const offers = buyBoxOffers(buyBox);
+  return offers.find((o) => (offerCondition(o.condition) ?? 'New') === 'New') ?? offers[0] ?? null;
+}
+
+/**
+ * That offer's price as a row shows a price — "$148.00": the product's own
+ * price there, as the page of a featured offer gives it (its delivery charge
+ * is in the full list). '' when the offers were not read.
+ */
+export function buyBoxPriceText(buyBox, currency) {
+  const offer = buyBoxOffer(buyBox);
+  return offer ? amount(offer.price, offer.currency ?? currency ?? null) : '';
+}
+
 /** Every offer behind a lost Buy Box as one text (a cell of an Excel sheet, a tooltip). */
 export function offersText(buyBox, currency) {
   const offers = buyBoxOffers(buyBox);
