@@ -71,6 +71,25 @@ export const DEALER_STORES = PAGE_STORES.filter((s) => s.dealer);
 
 export const PAGE_STORE_KEYS = new Set(PAGE_STORES.map((s) => s.key));
 
+// With how many units of ours, in the store's own country, there is nothing to
+// sell on that store. None for every store; on Menards ONE unit is as good as
+// none (user, 2026-12-03: "todo producto que tenga una unidad en Atlanta
+// disponible, el status automático va a ser out of stock … el link puede que
+// esté roto, pero como tiene una sola unidad, debería marcarme por encima del
+// link roto out of stock" — five Menards links stood Broken that day, each of
+// a product with 1 unit in Atlanta). Read by the Where to Buy check (a page
+// that is down: Out of stock, not Broken; which sold-out links are read again
+// every day) and by Listing Health's "In Stock on the Store".
+export const NOTHING_TO_SELL_AT = { menards: 1 };
+
+/**
+ * Are that many units of ours, in the store's country, nothing to sell on that
+ * store? A product Odoo does not track has no figure (null / undefined): never
+ * taken as none.
+ */
+export const nothingToSell = (retailer, units) => units != null && Number.isFinite(Number(units))
+  && Number(units) <= (NOTHING_TO_SELL_AT[retailer] ?? 0);
+
 // Is this reading of a store page compared by Price Alignment? Only a page on
 // this very product (or one that names no model at all), with a price.
 export const readingCounts = (row) => row?.price != null

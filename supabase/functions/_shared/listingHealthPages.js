@@ -12,7 +12,7 @@
 //     report, handed in by the caller, never worked out again here.
 // Pure: the reads are the callers' (the app's api/listingHealthPages.js and
 // the health-refresh function), so both build the same rows.
-import { PAGE_STORES } from './pageStores.js';
+import { PAGE_STORES, nothingToSell } from './pageStores.js';
 
 // Each marketplace: its country, where its id is kept and the stores (the
 // Where to Buy retailers) that are its pages. The keys are the product's
@@ -154,9 +154,10 @@ export const pricedStores = (page) => stores(page).filter((s) => s.priceStatus);
  * whether it is in stock. A page sold out while OUR warehouse of that country
  * has none either is left out — there is nothing to sell (the rule of Price
  * Alignment and of the Where to Buy check, 2026-11-26). Not tracked is never 0.
+ * On Menards one unit of ours is none (`nothingToSell`, 2026-12-03).
  */
 export const stockStores = (page) => readStores(page).filter((s) => !s.broken && !s.wrong && s.inStock != null
-  && !(s.inStock === false && s.ourStock != null && s.ourStock <= 0));
+  && !(s.inStock === false && nothingToSell(s.retailer, s.ourStock)));
 
 const money = (v, market) => (v == null ? '—' : `${market === 'us' ? '$' : 'C$'}${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
 const COUNTRY = { ca: 'Canada', us: 'the USA' };

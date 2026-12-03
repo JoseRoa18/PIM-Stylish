@@ -105,7 +105,8 @@
 // has no stock: such a 404 on the offer's own page is "sold out" too, from
 // the latest Best Buy snapshot (channel_health 'bestbuy', twice a day). And
 // since 2026-11-26 any store's page that is down while we have no stock of the
-// product in that store's country is sold out as well (downWithoutStock).
+// product in that store's country is sold out as well (downWithoutStock) — on
+// Menards with one unit of ours too (2026-12-03).
 //
 // An Amazon page that shows no featured offer is a LOST BUY BOX (user,
 // 2026-12-03 — _shared/buyBox.js): the link stays OK and on the websites, its
@@ -122,7 +123,7 @@ import { resolveWixSite, siteSells } from "../_shared/wixSites.ts";
 import { WTB_RETAILERS, wtbRetailer, cleanWtbUrl, linksToShow, isHiddenLink, withWhereToBuySection } from "../_shared/whereToBuy.js";
 import { readProductPage, menardsRead, lowesRecordRead, pimCatalog, skuCheck, SURE_READERS, ronaServiceUrl, withRonaService, ronaServiceFor, ronaInfoFor, ronaServiceRead, ronaServicePage, buyBoxOffersUrl, withBuyBoxOffers } from "../_shared/pageProduct.js";
 import { normSku } from "../_shared/pageReaders/common.js";
-import { PAGE_STORES, readingCounts, followsMonthlyPromo } from "../_shared/pageStores.js";
+import { PAGE_STORES, readingCounts, followsMonthlyPromo, nothingToSell } from "../_shared/pageStores.js";
 import { priceOff } from "../_shared/priceTolerance.js";
 import { etToday, periodOfDay, prevPeriod, promoWindow, shiftDay, PROMO_DATE_COLUMNS, type Market } from "../_shared/promoCalendar.ts";
 // Price Alignment's own report (the Pricing page's code), for the problems
@@ -1944,6 +1945,13 @@ async function bestBuySoldOut(): Promise<BestBuySoldOut> {
 //     makes it Broken — a link that was really wrong does not stay hidden.
 // The dealers watched for their price only (site "dealers") are on no page and
 // have no country in the registry: their links are judged as before.
+// On Menards ONE unit of ours counts as none (user, 2026-12-03: "todo producto
+// que tenga una unidad en Atlanta disponible, el status automático va a ser
+// out of stock … debería marcarme por encima del link roto out of stock" —
+// five Menards links stood Broken that day, each of a product with 1 unit in
+// Atlanta): `nothingToSell` (pageStores.js) says with how many units of ours a
+// store has nothing to sell. The three limits above hold there too: a Menards
+// page that opens, or that shows another product, is judged as before.
 type OwnStock = Map<string, number>; // "SKU|market" → units available
 const stockKey = (sku: string, market: string) => `${sku}|${market}`;
 async function ownStock(skus: string[]): Promise<OwnStock> {
@@ -1961,8 +1969,10 @@ function downWithoutStock(row: DueRow, o: Outcome, stock: OwnStock): string | nu
   const market = wtbRetailer(row.retailer)?.market;
   if (!market || !COUNTRY_NAME[market]) return null;
   const units = stock.get(stockKey(row.sku, market));
-  if (units === undefined || units > 0) return null;
-  return `The page is down while we have no stock in ${COUNTRY_NAME[market]}`;
+  if (units === undefined || !nothingToSell(row.retailer, units)) return null;
+  return units > 0
+    ? `The page is down while we have only ${units} unit${units === 1 ? "" : "s"} in ${COUNTRY_NAME[market]}`
+    : `The page is down while we have no stock in ${COUNTRY_NAME[market]}`;
 }
 /** A down page judged with our stock: sold out when we have none, else as it was. */
 function withOwnStock(row: DueRow, o: Judged, stock: OwnStock): Judged {
@@ -2860,8 +2870,9 @@ async function attentionReread(plan: AttentionPlan, opts: { dryRun?: boolean; as
   const pages = new Map<string, Set<string>>();
   for (const { r, kind } of kinds) {
     if (kind === "sold_out") {
+      // None of ours to sell there (on Menards one unit is none: nothingToSell).
       const units = r.market ? stock.get(stockKey(r.sku, r.market)) : undefined;
-      if (units !== undefined && units <= 0) { leftOut.no_stock_of_ours += 1; continue; }
+      if (units !== undefined && nothingToSell(r.retailer, units)) { leftOut.no_stock_of_ours += 1; continue; }
     }
     if (!plan.scraperApiStores && SCRAPERAPI_FIRST.has(r.retailer)) { leftOut.scraperapi_store += 1; continue; }
     if (!plan.onPassDays && passWeekdays(r.retailer).includes(weekday)) { leftOut.pass_day += 1; continue; }
