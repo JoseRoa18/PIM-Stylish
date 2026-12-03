@@ -8,6 +8,9 @@ import { sectionOf, sectionsFor } from '../lib/sections';
 import { autoDescription } from '../lib/autoMetrics';
 import { addWeeks, weekDays, weekRange, weekSoFar, weekStartLabel, weekTag } from '../lib/weeks';
 import { dayLong, dayName, dayShort, dayTag, isSunday, isWeekend } from '../lib/days';
+import { isRichNote } from '../lib/richNote';
+import RichNote from './RichNote';
+import NoteEditorDialog from './NoteEditorDialog';
 
 // One market of a board as the EOS grid (user's layout choice, 2026-11-04):
 // rows grouped by theme, one line each — the owner's initials, the
@@ -39,7 +42,9 @@ import { dayLong, dayName, dayShort, dayTag, isSunday, isWeekend } from '../lib/
 // 2026-12-03: "crear otra tab … detailed, que va por día"): `weeks` holds the
 // days and `thisWeek` today — the column in progress, whose numbers from the
 // PIM are "so far". People type up to today; a week starts at the line before
-// its Sunday, and Saturdays and Sundays are a shade darker.
+// its Sunday, and Saturdays and Sundays are a shade darker. A text row there
+// (Special activity) is written in a box that opens on a click, with bold,
+// bullets and numbers (user, 2026-12-03; NoteEditorDialog, lib/richNote.js).
 export default function ScorecardTable({ board, metrics, values, weeks, thisWeek, canWrite, isAdmin, onSave, onEditMetric, canEditTarget = null, onEditTarget = null, groups: ownGroups = null, plain = false, daily = false }) {
   // The tab's themes: a department's own, else the marketplaces' (sections.js).
   const sections = sectionsFor(board);
@@ -277,6 +282,9 @@ function ValueCell({ metric, week, row, current, running, editable, daily = fals
   const [draft, setDraft] = useState(null); // text while editing
   const [saving, setSaving] = useState(false);
   const [reading, setReading] = useState(false); // a long note open in full
+  const [writing, setWriting] = useState(false); // the box a text row of a day-by-day tab is written in
+  // A text row of a day-by-day tab is written in that box, with formatting; anywhere else a cell is typed in place.
+  const boxed = daily && metric.unit === 'text';
   const shown = formatValue(metric.unit, row);
   // A week in progress is never judged against the target: sales at mid-week would always miss it.
   const ok = running ? null : meetsTarget(metric, row?.value);
@@ -288,7 +296,7 @@ function ValueCell({ metric, week, row, current, running, editable, daily = fals
   const soFarNow = running && (!daily || row?.origin === 'auto');
   const ink = ok === true ? 'text-success' : ok === false ? 'text-error' : '';
   const isText = metric.unit === 'text' || (row?.value == null && row?.note);
-  const longNote = isText && shown.length > 7;
+  const longNote = isText && (shown.length > 7 || shown.includes('\n'));
   const label = daily ? `${metric.name}, ${dayTag(week)}` : `${metric.name}, ${weekTag(week)} (numbers of ${weekRange(addWeeks(week, -1))})`;
 
   async function commit() {
@@ -329,6 +337,16 @@ function ValueCell({ metric, week, row, current, running, editable, daily = fals
   const soFar = soFarNow && row ? (daily ? `So far today · updated ${updated}` : `So far: ${weekSoFar(addWeeks(week, -1))} · updated ${updated}`) : null;
   const title = [soFar, ok === true ? 'On target' : ok === false ? 'Off target' : null, row?.note && row?.value != null ? row.note : isText ? shown : null, row?.origin === 'auto' ? 'Filled by the PIM' : null].filter(Boolean).join(' · ') || undefined;
 
+  // What the box saves: its HTML as the day's note, or nothing when it was left empty.
+  async function saveNote(html) {
+    setSaving(true);
+    try {
+      await onSave(metric, week, html ? { value: null, note: html } : null);
+    } finally {
+      setSaving(false);
+    }
+  }
+
   if (draft != null) {
     return (
       // The input takes the cell's own box (no minimum width, the button's
@@ -354,7 +372,17 @@ function ValueCell({ metric, week, row, current, running, editable, daily = fals
   }
   return (
     <td className={cn('border-b border-outline-variant', column, ink, edge)} title={title}>
-      {longNote ? (
+      {boxed && editable ? (
+        // The cell opens the box it is written in — to write a note, or to change the one it holds.
+        <button
+          type="button"
+          onClick={() => setWriting(true)}
+          aria-label={`${label}: ${shown ? 'edit the note' : 'empty. Write a note'}`}
+          className="w-full min-h-[2.25rem] px-2 py-1.5 text-left hover:bg-on-surface/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary rounded-sm"
+        >
+          {content}
+        </button>
+      ) : longNote ? (
         // A long note (the AI's "Actions taken" note, a typed comment) opens in
         // full to read or copy (user, 2026-11-05); Edit is in the dialog when the cell is editable.
         <button
@@ -382,8 +410,18 @@ function ValueCell({ metric, week, row, current, running, editable, daily = fals
           title={metric.name}
           subtitle={`${daily ? dayLong(week) : `${weekTag(week)} · numbers of ${weekRange(addWeeks(week, -1))}`}${row?.origin === 'auto' ? ' · written by the PIM' : ''}`}
           text={shown}
+          html={isRichNote(row?.note) ? row.note : null}
           onClose={() => setReading(false)}
           onEdit={editable ? () => { setReading(false); setDraft(toInput(metric.unit, row)); } : null}
+        />
+      )}
+      {writing && (
+        <NoteEditorDialog
+          title={metric.name}
+          subtitle={dayLong(week)}
+          note={row?.note ?? ''}
+          onSave={saveNote}
+          onClose={() => setWriting(false)}
         />
       )}
     </td>
@@ -442,7 +480,7 @@ function NoteBody({ text }) {
  * cell's tooltip showed over the text) into <main>, not <body>: there the
  * dialog's header became a second banner landmark.
  */
-function NoteDialog({ title, subtitle, text, onClose, onEdit }) {
+function NoteDialog({ title, subtitle, text, html = null, onClose, onEdit }) {
   const [copied, setCopied] = useState(null); // 'ok' | 'error'
   async function copy() {
     try {
@@ -478,7 +516,8 @@ function NoteDialog({ title, subtitle, text, onClose, onEdit }) {
         </>
       )}
     >
-      <NoteBody text={text} />
+      {/* a note written with formatting is drawn with it; Copy still copies its words */}
+      {html ? <RichNote html={html} /> : <NoteBody text={text} />}
     </Dialog>,
     document.getElementById('main-content') ?? document.body,
   );

@@ -28,6 +28,8 @@ import {
  *   minRows     — minimum visible rows (controls min-height)
  *   ariaLabel   — the field's name for screen readers (the visible label sits
  *                 outside the editor)
+ *   autoFocus   — the caret starts in the box, at the end of what it holds (a
+ *                 box opened to be written in: a note's dialog)
  */
 export default function RichTextEditor({
   value,
@@ -36,6 +38,7 @@ export default function RichTextEditor({
   placeholder = '',
   minRows = 4,
   ariaLabel,
+  autoFocus = false,
 }) {
   const editor = useEditor({
     extensions: [
@@ -63,6 +66,7 @@ export default function RichTextEditor({
     ],
     content: value || '',
     editable: !disabled,
+    autofocus: autoFocus ? 'end' : false,
     onUpdate: ({ editor: ed }) => {
       // TipTap returns "<p></p>" for an empty doc — normalize to '' so the
       // dirty-detector and the patch builder treat empty as null.

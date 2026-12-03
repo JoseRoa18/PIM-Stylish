@@ -69,6 +69,8 @@ export async function listValues(metricIds, fromWeek, toWeek, { daily = false } 
   return out;
 }
 
+// A note in a log line: its words on one line, the first 300 characters.
+const logText = (text) => { const one = String(text ?? '').replace(/\s*\n\s*/g, ' / '); return one.length > 300 ? `${one.slice(0, 297)}…` : one; };
 const metricWhere = (m) => `${BOARD_BY_KEY[m.board]?.label ?? m.board} · ${m.name}${m.market ? ` (${MARKET_LABEL[m.market]})` : ''}`;
 
 /**
@@ -91,7 +93,7 @@ export async function saveValue(metric, week, parsed, { daily = false } = {}) {
     .select(`metric_id, ${column}, value, note, origin, updated_at`)
     .single();
   if (error) throw error;
-  logActivity({ action: 'update', entityType: 'scorecard', entityId: metric.id, summary: `EOS ScoreCard · ${metricWhere(metric)} ${tag(week)}: ${formatValue(metric.unit, data)}`, metadata: { ...when, value: data.value, note: data.note } });
+  logActivity({ action: 'update', entityType: 'scorecard', entityId: metric.id, summary: `EOS ScoreCard · ${metricWhere(metric)} ${tag(week)}: ${logText(formatValue(metric.unit, data))}`, metadata: { ...when, value: data.value, note: data.note } });
   return data;
 }
 

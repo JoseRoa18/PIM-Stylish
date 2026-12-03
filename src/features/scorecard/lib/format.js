@@ -1,3 +1,5 @@
+import { noteText } from './richNote';
+
 // How a measurable's numbers are shown, typed and judged. Percentages are
 // stored as fractions (0.95) and typed as percent numbers (95).
 
@@ -40,8 +42,10 @@ export function formatNumber(unit, value) {
 /** A stored value as shown: the number, else the typed note. */
 export function formatValue(unit, row) {
   if (!row) return '';
-  if (unit === 'text') return row.note ?? (row.value != null ? formatNumber('number', row.value) : '');
-  return row.value != null ? formatNumber(unit, row.value) : row.note ?? '';
+  // a note is shown as its words, also one written with formatting (lib/richNote.js)
+  const note = row.note == null ? null : noteText(row.note);
+  if (unit === 'text') return note ?? (row.value != null ? formatNumber('number', row.value) : '');
+  return row.value != null ? formatNumber(unit, row.value) : note ?? '';
 }
 
 /** The text an input starts with when editing a stored value. */
