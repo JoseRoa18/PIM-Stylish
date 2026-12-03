@@ -69,10 +69,27 @@ export function offerText(offer, currency) {
   ].filter(Boolean).join(' · ');
 }
 
-/** The offer that stands for a lost Buy Box where one price must be shown: the cheapest new one, else the cheapest. */
+const isNew = (offer) => (offerCondition(offer?.condition) ?? 'New') === 'New';
+
+/**
+ * The offer that stands for a lost Buy Box where one price must be shown: our
+ * own new offer (the cheapest), else another seller's new one, else the
+ * cheapest of any condition.
+ */
 export function buyBoxOffer(buyBox) {
   const offers = buyBoxOffers(buyBox);
-  return offers.find((o) => (offerCondition(o.condition) ?? 'New') === 'New') ?? offers[0] ?? null;
+  return offers.find((o) => isNew(o) && isOwnSeller(o.seller)) ?? offers.find(isNew) ?? offers[0] ?? null;
+}
+
+/**
+ * The offer Price Alignment judges for a lost Buy Box (user, 2026-12-03: that
+ * price is compared "igual como los demás precios"): the same offer, only
+ * when it is a NEW one — a used unit's price says nothing about the MAP.
+ * null when the list was not read or holds only used offers.
+ */
+export function buyBoxNewOffer(buyBox) {
+  const offer = buyBoxOffer(buyBox);
+  return offer && isNew(offer) ? offer : null;
 }
 
 /**

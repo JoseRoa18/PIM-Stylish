@@ -46,11 +46,12 @@ const sameUrl = (a, b) => String(a ?? '').trim() === String(b ?? '').trim();
 function priceVerdicts(report, store) {
   const out = new Map();
   if (!report) return out;
-  for (const r of report.aligned ?? []) out.set(r.sku, { status: 'aligned', live: r.live ?? null, expected: r.expected ?? null, source: r.source ?? null });
+  // `buyBox`: Amazon shows no featured offer, and the price judged is the offer's behind "See All Buying Options".
+  for (const r of report.aligned ?? []) out.set(r.sku, { status: 'aligned', live: r.live ?? null, expected: r.expected ?? null, source: r.source ?? null, buyBox: Boolean(r.buy_box) });
   for (const r of report.problems ?? []) {
     if (r.status === 'no_map') continue;
     if (store?.unsureUncounted && (r.in_stock === false || r.unconfirmed)) continue;
-    out.set(r.sku, { status: 'problem', kind: r.status, live: r.live ?? null, expected: r.expected ?? null, source: r.source ?? null });
+    out.set(r.sku, { status: 'problem', kind: r.status, live: r.live ?? null, expected: r.expected ?? null, source: r.source ?? null, buyBox: Boolean(r.buy_box) });
   }
   return out;
 }
@@ -120,6 +121,7 @@ export function buildPageMaps({ products = [], aliases = [], amazon = [], links 
           live: price?.live ?? null,
           expected: price?.expected ?? null,
           expectedSource: price?.source ?? null,
+          buyBoxLost: Boolean(price?.buyBox),
         };
       });
       // Coverage's rule: its id there, or a page link that is not Broken.
@@ -177,11 +179,15 @@ export function pageFound(key, page) {
     case 'pg_right_product':
       return wrongStores(page).map((s) => `The ${s.label} link opens another product${s.model ? ` (${s.model})` : ''}.`).join(' ');
     case 'pg_price_aligned':
-      return pricedStores(page).filter((s) => s.priceStatus === 'problem').map((s) => (
-        s.priceKind === 'promo_missing'
-          ? `${s.label} shows ${money(s.live, s.market)} and the promotion price is ${money(s.expected, s.market)}.`
-          : `${s.label} shows ${money(s.live, s.market)} and the PIM expects ${money(s.expected, s.market)}.`
-      )).join(' ');
+      return pricedStores(page).filter((s) => s.priceStatus === 'problem').map((s) => {
+        // A lost Buy Box: the store shows no price of its own — the one judged is behind the button.
+        const shows = s.buyBoxLost
+          ? `${s.label} has no featured offer; the offer behind "See All Buying Options" is ${money(s.live, s.market)}`
+          : `${s.label} shows ${money(s.live, s.market)}`;
+        return s.priceKind === 'promo_missing'
+          ? `${shows} and the promotion price is ${money(s.expected, s.market)}.`
+          : `${shows} and the PIM expects ${money(s.expected, s.market)}.`;
+      }).join(' ');
     case 'pg_in_stock':
       return stockStores(page).filter((s) => s.inStock === false).map((s) => (
         s.ourStock != null

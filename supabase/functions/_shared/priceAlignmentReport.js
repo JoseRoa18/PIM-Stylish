@@ -9,6 +9,7 @@ import { etToday, promoWindow, windowContains, periodOfDay, prevPeriod, shiftDay
 import { PAGE_STORES, followsMonthlyPromo } from './pageStores.js';
 import { NLP_MIN_DISCOUNT, NLP_CATEGORIES, nlpDiscount } from './homeDepotCaNlp.js';
 import { priceOff } from './priceTolerance.js';
+import { buyBoxNewOffer } from './buyBox.js';
 
 // The brand rule of a Wix store (wixSiteSells in the app, siteSells on the server).
 function siteSellsBrand(cfg, brand) {
@@ -319,7 +320,7 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
       // Snapshots older than the expected-price rollout can't be classified.
       if (!('expected' in r)) { legacy = true; continue; }
       // A price read from the store's page carries where and when it was read.
-      const page = r.url ? { url: r.url, read_at: r.read_at ?? null, unconfirmed: r.sku_check !== 'match', in_stock: r.in_stock ?? null, page_note: r.page_note ?? null } : {};
+      const page = r.url ? { url: r.url, read_at: r.read_at ?? null, unconfirmed: r.sku_check !== 'match', in_stock: r.in_stock ?? null, page_note: r.page_note ?? null, ...(r.buy_box ? { buy_box: r.buy_box } : {}) } : {};
 
       if (r.expected == null) {
         tally('no_map');
@@ -588,6 +589,8 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
    * entonces no cuenta para misalignment … para todos los demás casos sí
    * cuenta"): there is nothing to sell at any price. Sold out on the store
    * while WE have units, or a product Odoo does not track, still counts.
+   * An Amazon page without a featured offer (a lost Buy Box) is judged by the
+   * offer behind "See All Buying Options" — see below.
    * A page that names no model at all is
    * compared but marked unconfirmed. Home Depot Canada keeps a kitchen sink at
    * MAP when its promo is under the 5% NLP minimum (the PIM's NLP workbook
@@ -637,20 +640,28 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
       // 'listing' (the right listing on its default option): the price read is the default finish's.
       if (r.sku_check === 'other' || r.sku_check === 'variant' || r.sku_check === 'listing' || (r.sku_check === 'unknown' && r.page_model)) { leave('otherProduct', 'other_product', sku, r); continue; }
       // Amazon: a page with no featured offer is a LOST BUY BOX (user,
-      // 2026-12-03), not a page "read without a price": counted apart, with
-      // the offers behind "See All Buying Options" and what the product is
-      // expected at. It is in no tile and no score, as a page without a
-      // price never was.
-      if (r.price == null && r.in_stock !== false && r.read_at && r.buy_box?.lost === true) {
+      // 2026-12-03), not a page "read without a price". Its price is the
+      // offer's behind "See All Buying Options" — our own new offer, else
+      // another seller's new one — and it is judged like any other price
+      // (user, the same day, about K-149S's $148: "se está comparando igual
+      // como los demás precios, ¿sí?" — "Sí, hazlo"). Only a list that could
+      // not be read, or one that holds no new offer, has nothing to compare:
+      // that page is left out, counted apart, with what the product is
+      // expected at.
+      const boxLost = r.price == null && r.in_stock !== false && Boolean(r.read_at) && r.buy_box?.lost === true;
+      const boxOffer = boxLost ? buyBoxNewOffer(r.buy_box) : null;
+      if (boxLost && !boxOffer) {
         leave('buyBoxLost', 'buy_box_lost', sku, r);
         const { base, expected } = expectedFor(sku);
         Object.assign(leftOut[leftOut.length - 1], { offers: r.buy_box.offers ?? null, expected: expected ?? null, map: base });
         continue;
       }
-      if (r.price == null || !r.read_at) { leave(r.in_stock === false ? 'soldOut' : 'noPrice', r.in_stock === false ? 'sold_out' : 'no_price', sku, r); continue; }
+      const price = boxOffer ? boxOffer.price : r.price;
+      const priceCurrency = boxOffer ? boxOffer.currency ?? r.currency : r.currency;
+      if (price == null || !r.read_at) { leave(r.in_stock === false ? 'soldOut' : 'noPrice', r.in_stock === false ? 'sold_out' : 'no_price', sku, r); continue; }
       // Sold out there and none with us: nothing to sell, so its price is not judged.
       if (r.in_stock === false && stock.has(sku) && stock.get(sku) <= 0) { leave('soldOutNoStock', 'sold_out_no_stock', sku, r); continue; }
-      if (r.currency && r.currency !== currency) { leave('otherCurrency', 'other_currency', sku, r); continue; }
+      if (priceCurrency && priceCurrency !== currency) { leave('otherCurrency', 'other_currency', sku, r); continue; }
       if (changedOn.has(sku) && etDay(r.read_at) < changedOn.get(sku)) { leave('readBeforeChange', 'read_before_change', sku, r); continue; }
       if (!readFrom || r.read_at < readFrom) readFrom = r.read_at;
       if (!readTo || r.read_at > readTo) readTo = r.read_at;
@@ -658,24 +669,28 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
       results.push({
         sku,
         state: 'live',
-        price: r.price,
+        price,
         expected: expected ?? null,
         expected_source: promo != null ? 'promo' : 'map',
         map: base,
         promo_period: promo?.period ?? null,
         promo_kind: promo?.kind ?? null,
         promo_window: promo ? { start: promo.windowStart, end: promo.windowEnd } : null,
-        price_diff: priceOff(r.price, expected),
+        price_diff: priceOff(price, expected),
         uncounted: Boolean(cfg.unsureUncounted && (r.in_stock === false || r.sku_check !== 'match')),
         url: r.url,
         read_at: r.read_at,
         sku_check: r.sku_check,
         in_stock: r.in_stock,
         page_note: r.page_note,
+        // The price above is not the page's own: it is this offer's, behind the button.
+        ...(boxOffer ? { buy_box: { lost: true, offers: r.buy_box.offers, seller: boxOffer.seller ?? null } } : {}),
       });
     }
     const report = classifySnapshot({ run_at: readTo, results });
-    return { ...report, leftOut: [...report.leftOut, ...leftOut], readFrom, readTo, ...left };
+    // How many of the compared products are lost Buy Boxes (their offer was the price judged).
+    const buyBoxCompared = results.filter((x) => x.buy_box && !x.uncounted).length;
+    return { ...report, leftOut: [...report.leftOut, ...leftOut], readFrom, readTo, ...left, buyBoxCompared };
   }
 
   /**

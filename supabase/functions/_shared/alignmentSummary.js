@@ -25,7 +25,8 @@ export const NOT_COMPARED = [
   { key: 'readBeforeChange', text: (n) => `${n} to read again` },
   { key: 'soldOutNoStock', text: (n) => `${n} sold out, none in our warehouse` },
   { key: 'soldOut', text: (n) => `${n} sold out, no price shown` },
-  { key: 'buyBoxLost', text: (n) => `${n} without the Buy Box` },
+  // Amazon's lost Buy Boxes are compared by the offer behind the button: only one with no new offer read is left out.
+  { key: 'buyBoxLost', text: (n) => `${n} without the Buy Box, no offer to compare` },
   { key: 'noPrice', text: (n) => `${n} without a price` },
   { key: 'noPriceOnFile', text: (n) => `${n} with no price to compare` },
   { key: 'otherProduct', text: (n) => `${n} on another product or finish` },

@@ -1187,6 +1187,8 @@ const priceRow = (r, status) => ({
   ...(r.read_at ? { page_read: String(r.read_at).slice(0, 10) } : {}),
   ...(r.unconfirmed ? { sku_not_confirmed_on_page: true } : {}),
   ...(r.in_stock === false ? { page_says: "sold out" } : {}),
+  // Amazon without a featured offer: `live` is the new offer behind the button, not a price the page shows.
+  ...(r.buy_box ? { buy_box_lost: true, live_is: `the offer behind "See All Buying Options"${r.buy_box.seller ? `, sold by ${r.buy_box.seller}` : ""}: the page features no offer` } : {}),
 });
 
 async function priceAlignment(ctx, input) {

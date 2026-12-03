@@ -969,7 +969,9 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                   result.readBeforeChange ? `${result.readBeforeChange} read before the expected price changed (a promotion started or ended), left out until read again` : null,
                   result.soldOut ? `${result.soldOut} sold out without a price` : null,
                   result.soldOutNoStock ? `${result.soldOutNoStock} sold out on the store with none in our warehouse, left out` : null,
-                  result.buyBoxLost ? `${result.buyBoxLost} without the Buy Box (no featured offer), left out` : null,
+                  // Amazon's lost Buy Boxes: compared by the offer behind the button; only one with no new offer read is left out.
+                  result.buyBoxCompared ? `${result.buyBoxCompared} of the compared without the Buy Box (the offer behind “See All Buying Options” is the price compared)` : null,
+                  result.buyBoxLost ? `${result.buyBoxLost} without the Buy Box and no new offer read, left out` : null,
                   result.noPrice ? `${result.noPrice} read without a price` : null,
                   // Never when or how the pages are read (user, 2026-11-24: "son reglas internas del sistema").
                 ].filter(Boolean).join(' · ')
@@ -1129,6 +1131,14 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                             {p.in_stock === false && (
                               <span className="ml-2 px-1.5 py-0.5 rounded text-label-md bg-surface-container text-on-surface-variant">Sold out</span>
                             )}
+                            {p.buy_box && (
+                              <span
+                                className="ml-2 px-1.5 py-0.5 rounded text-label-md bg-surface-container text-on-surface-variant whitespace-nowrap"
+                                title={`${cfg.short} shows no featured offer: the price is the offer's behind “See All Buying Options”${p.buy_box.seller ? `, sold by ${p.buy_box.seller}` : ''}`}
+                              >
+                                Buy Box lost
+                              </span>
+                            )}
                             {p.page_note && (
                               <span className="ml-2 px-1.5 py-0.5 rounded text-label-md bg-tertiary-container/60 text-on-tertiary-container" title={p.page_note}>
                                 {/coupon|cart/i.test(p.page_note) ? 'Lower in cart' : /open box|used|refurbished/i.test(p.page_note) ? 'Not new' : 'Note'}
@@ -1161,7 +1171,15 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
             </div>
           )}
 
-          <BuyBoxLostList cfg={cfg} entries={(result.leftOut ?? []).filter((e) => e.reason === 'buy_box_lost')} money={money} />
+          <BuyBoxLostList
+            cfg={cfg}
+            money={money}
+            entries={[
+              ...(result.problems ?? []).filter((p) => p.buy_box).map((p) => ({ sku: p.sku, url: p.url, offers: p.buy_box.offers, expected: p.expected, verdict: priceSide(p) })),
+              ...(result.aligned ?? []).filter((p) => p.buy_box).map((p) => ({ sku: p.sku, url: p.url, offers: p.buy_box.offers, expected: p.expected, verdict: 'ok' })),
+              ...(result.leftOut ?? []).filter((e) => e.reason === 'buy_box_lost').map((e) => ({ ...e, verdict: 'left' })),
+            ]}
+          />
         </>
       )}
     </div>
@@ -1170,9 +1188,18 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
 
 // Amazon's lost Buy Boxes (user, 2026-12-03: a page with no featured offer is
 // a lost Buy Box, and the offers behind "See All Buying Options" are to be
-// seen). They are in no tile and no score, like every page without a featured
-// price: this list says which products they are, what each offer behind the
-// button costs and who sells it, next to the price the PIM expects.
+// seen). Each is compared like any other price — the new offer behind the
+// button against what the PIM expects ("se está comparando igual como los
+// demás precios, ¿sí?" — "Sí, hazlo") — so it is in the tiles and, when it is
+// off, among the problems. This list says which products they are, what each
+// offer behind the button costs and who sells it, and how it compares.
+const BOX_VERDICT = {
+  ok: { label: 'At the expected price', cls: 'text-success', Icon: CheckCircle2 },
+  below: { label: 'Below', cls: 'text-error', Icon: ArrowDown },
+  above: { label: 'Above', cls: 'text-on-surface-variant', Icon: ArrowUp },
+  none: { label: 'No price in the PIM', cls: 'text-on-surface-variant', Icon: null },
+  left: { label: 'Not compared', cls: 'text-on-surface-variant', Icon: null },
+};
 function BuyBoxLostList({ cfg, entries, money }) {
   if (!entries.length) return null;
   const currency = cfg.market === 'us' ? 'USD' : 'CAD';
@@ -1183,7 +1210,7 @@ function BuyBoxLostList({ cfg, entries, money }) {
       <div>
         <h3 className="text-title-md text-on-surface font-medium">Buy Box lost ({rows.length})</h3>
         <p className="text-body-sm text-on-surface-variant mt-0.5">
-          {cfg.short} shows no featured offer for these products: a shopper has to open “See All Buying Options”. They are in no count above.
+          {cfg.short} shows no featured offer for these products: a shopper has to open “See All Buying Options”. The new offer behind the button is compared with the expected price, like any other price.
         </p>
       </div>
       <div className="relative overflow-auto max-h-[50vh] rounded-xl border border-outline-variant" data-lenis-prevent tabIndex={0}>
@@ -1193,12 +1220,14 @@ function BuyBoxLostList({ cfg, entries, money }) {
               <th className={`${th} text-left`}>SKU</th>
               <th className={`${th} text-left`}>Offers behind the button</th>
               <th className={`${th} text-right`}>Expected</th>
+              <th className={`${th} text-left`}>Compared</th>
               <th className={`${th} text-left`}>Page</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((e) => {
               const offers = buyBoxOffers({ offers: e.offers });
+              const verdict = BOX_VERDICT[e.verdict] ?? BOX_VERDICT.left;
               return (
                 <tr key={e.sku} className="border-t border-outline-variant/40 odd:bg-surface-container-low/30 align-top">
                   <td className="px-4 py-2">
@@ -1219,6 +1248,12 @@ function BuyBoxLostList({ cfg, entries, money }) {
                       : <span className="text-on-surface-variant">The offers could not be read yet</span>}
                   </td>
                   <td className="px-4 py-2 text-right tabular-nums font-semibold text-on-surface whitespace-nowrap">{e.expected != null ? money(e.expected) : '—'}</td>
+                  <td className="px-4 py-2 whitespace-nowrap">
+                    <span className={`inline-flex items-center gap-1 text-label-md font-medium ${verdict.cls}`}>
+                      {verdict.Icon && <verdict.Icon className="w-3.5 h-3.5" aria-hidden="true" />}
+                      {verdict.label}
+                    </span>
+                  </td>
                   <td className="px-4 py-2 whitespace-nowrap">
                     {e.url ? (
                       <a href={e.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary underline underline-offset-2">

@@ -98,7 +98,7 @@ const REASONS = [
   { key: 'read_before_change', label: () => 'Read before the expected price changed', meaning: () => 'A promotion started or ended for the product after its page was last read, so that reading says nothing about today\'s expected price. Left out until the page is read again.' },
   { key: 'sold_out', label: () => 'Sold out, no price on the page', meaning: () => 'The store shows the product sold out, without a price.' },
   { key: 'sold_out_no_stock', label: () => 'Sold out on the store, none in our warehouse', meaning: (cfg) => `The store shows the product sold out and our own warehouse in ${countryOf(cfg)} has no units either: there is nothing to sell, so its price is not compared. A product sold out on the store while we have units still counts.` },
-  { key: 'buy_box_lost', label: () => 'Buy Box lost: no featured offer', meaning: () => 'Amazon shows no featured offer for the product: a shopper has to open "See All Buying Options". The offers behind that button are in "Offers Behind the Buy Box" (price, delivery, who sells it), next to the price the PIM expects. Its price is not compared.' },
+  { key: 'buy_box_lost', label: () => 'Buy Box lost: no featured offer', meaning: () => 'Amazon shows no featured offer for the product: a shopper has to open "See All Buying Options". A lost Buy Box is compared by the new offer behind that button, like any other price (those products are on the price sheets, with "Lost" under Buy Box). A product is left out here only when no new offer could be read behind the button: what was read is in "Offers Behind the Buy Box", next to the price the PIM expects.' },
   { key: 'no_price', label: () => 'Read without a price', meaning: () => 'The page showed no price when it was read, or it has not been read yet.' },
   { key: 'no_price_on_file', label: () => 'On the store, no price to compare', meaning: (cfg) => (cfg.pagePrices
     ? 'The product is listed on the store and there is no price to compare. The store\'s connection gives a price only through a promotion; a product outside every promotion is compared at the price its own page on the store shows, and this one\'s page gave none to use: no link to its page in the PIM, a broken link, a page without a price, or a page that opens another product.'
@@ -130,7 +130,7 @@ const WIDTHS = {
   'Expected From': 20, Promotion: 32, 'Promotion Starts': 12, 'Promotion Ends': 12,
   'MAP Blue': 11, 'MAP Orange': 11, 'MAP Purple': 11, MSRP: 11,
   'Our Stock': 11, 'Sold 30 d': 9, 'Sold 90 d': 9,
-  Page: 46, 'SKU Confirmed': 11, 'In Stock on the Store': 12, 'Page Note': 38,
+  Page: 46, 'SKU Confirmed': 11, 'In Stock on the Store': 12, 'Page Note': 38, 'Buy Box': 9,
   'Offers Behind the Buy Box': 70, 'Expected Price': 13,
   Reason: 42, 'Page Shows': 16, 'Price Read': 11, Currency: 9,
 };
@@ -171,7 +171,16 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
     const p = product.get(sku) ?? {};
     return [sku, ...(code ? [data.codes?.get(sku) ?? ''] : []), p.model_name ?? '', p.brand ?? '', p.category ? labels.category(p.category) : '', p.upc ?? '', p.is_obsolete ? 'Yes' : ''];
   };
-  const pageCells = (e) => [e.url ?? '', e.url ? (e.unconfirmed ? 'No' : 'Yes') : '', yesNo(e.in_stock), e.page_note ?? ''];
+  // Amazon's lost Buy Boxes among the compared products: their price is the
+  // offer's behind "See All Buying Options" (user, 2026-12-03), so the row says
+  // so and lists what is behind the button. The two columns exist only on a
+  // channel that has such a row.
+  const boxCompared = [...(report.problems ?? []), ...(report.aligned ?? [])].some((e) => e.buy_box);
+  const pageHeaders = [...PAGE_HEADERS, ...(boxCompared ? ['Buy Box', 'Offers Behind the Buy Box'] : [])];
+  const pageCells = (e) => [
+    e.url ?? '', e.url ? (e.unconfirmed ? 'No' : 'Yes') : '', yesNo(e.in_stock), e.page_note ?? '',
+    ...(boxCompared ? [e.buy_box ? 'Lost' : '', e.buy_box ? offersText(e.buy_box, currency) : ''] : []),
+  ];
 
   // ---- the price sheets ----
   const sections = [
@@ -180,7 +189,7 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
     { title: 'Where the expected price comes from', color: '455A64', headers: ['Expected From', 'Promotion', 'Promotion Starts', 'Promotion Ends'] },
     { title: `Prices in the PIM (${currency})`, color: '1E5631', headers: ['MAP Blue', 'MAP Orange', 'MAP Purple', 'MSRP'] },
     { title: `Our stock and sales — ${country}`, color: '4E342E', headers: ['Our Stock', 'Sold 30 d', 'Sold 90 d'] },
-    ...(isPage ? [{ title: 'What the store page showed', color: '6A1B9A', headers: PAGE_HEADERS }] : []),
+    ...(isPage ? [{ title: 'What the store page showed', color: '6A1B9A', headers: pageHeaders }] : []),
   ];
   const headers = sections.flatMap((s) => s.headers);
   const col = (h) => headers.indexOf(h);
@@ -359,6 +368,10 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
               : 'The store page the price was read on — only for a product outside every promotion: the store\'s connection gives no price for it, so its price is the one its page shows. Empty where the price came from the connection.'],
             ['SKU Confirmed', 'No = the page names no model the PIM can match to this SKU: the price is compared, but look at the page.'],
             ['In Stock on the Store', 'What the page said when it was read.'],
+            ...(boxCompared ? [
+              ['Buy Box', `Lost = ${cfg.short} shows no featured offer for the product: a shopper has to open "See All Buying Options". The price under "${liveHeader}" is then the new offer's behind that button — ours when we have one there — and it is compared like any other price.`],
+              ['Offers Behind the Buy Box', 'Every offer behind that button: its price, its delivery charge, who sells it, who ships it, and its condition when it is not new.'],
+            ] : []),
           ] : []),
         ],
       },
