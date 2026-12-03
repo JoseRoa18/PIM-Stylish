@@ -158,14 +158,17 @@ export async function operationsValues({ admin, odoo, rows, loop, thisColumn, ru
   // ---- the PIM's stock and sales (today): this week's column --------------------
   const wantsStock = loop.includes(thisColumn) && (has(STOCK_KEYS) || keys.has("ops_oos_assembly_loss"));
   let products: { sku: string; category: string; workflow_status: string; is_obsolete: boolean }[] = [];
-  const stock: Record<Market, Map<string, { available: number; onHand: number; onOrder: number }>> = { ca: new Map(), us: new Map() };
+  const stock: Record<Market, Map<string, { available: number; onHand: number; inTransit: number }>> = { ca: new Map(), us: new Map() };
   if (wantsStock || has(ORDER_KEYS)) {
     products = (await allRows(() => admin.from("products").select("sku, category, workflow_status, is_obsolete").order("sku"))).map((p: any) => ({ ...p, category: String(p.category ?? "") }));
   }
   const live = products.filter((p) => p.workflow_status !== "archived");
   if (wantsStock) {
-    const inv = await allRows(() => admin.from("product_inventory").select("market, sku, available, on_hand, warehouses").order("market").order("sku")) as { market: Market; sku: string; available: number; on_hand: number | null; warehouses: Record<string, { on_order?: number }> | null }[];
-    for (const r of inv) stock[r.market]?.set(r.sku, { available: Number(r.available) || 0, onHand: Math.max(0, Number(r.on_hand) || 0), onOrder: Number(r.warehouses?.[WAREHOUSE[r.market]]?.on_order) || 0 });
+    const inv = await allRows(() => admin.from("product_inventory").select("market, sku, available, on_hand, warehouses").order("market").order("sku")) as { market: Market; sku: string; available: number; on_hand: number | null; warehouses: Record<string, { in_transit?: number }> | null }[];
+    // `inTransit`: what is on its way to the country's warehouse (inventory-pull: the transfers still to do into CBG /
+    // ATL from a vendor's warehouse; an assembled product by its main piece). Until 2026-12-03 it was the open purchase
+    // orders' units (`on_order`): the user, told the rows still counted those, "Sí, pásalo también a tránsito".
+    for (const r of inv) stock[r.market]?.set(r.sku, { available: Number(r.available) || 0, onHand: Math.max(0, Number(r.on_hand) || 0), inTransit: Number(r.warehouses?.[WAREHOUSE[r.market]]?.in_transit) || 0 });
     const sales = await allRows(() => admin.from("product_sales").select("market, sku, units_90").order("market").order("sku")) as { market: Market; sku: string; units_90: number }[];
     const pace: Record<Market, Map<string, number>> = { ca: new Map(), us: new Map() }; // units a day, last 90 days
     for (const s of sales) pace[s.market]?.set(s.sku, (Number(s.units_90) || 0) / 90);
@@ -173,9 +176,9 @@ export async function operationsValues({ admin, odoo, rows, loop, thisColumn, ru
       const here = stock[market];
       // The share of the products Odoo tracks in the country that have stock (the Company tab's own number).
       if (here.size) put("ops_in_stock", market, thisColumn, t.ratio([...here.values()].filter((s) => s.available > 0).length, here.size));
-      // Selling products whose stock — available for use plus on order — lasts under 70 days at the 90-day pace.
+      // Selling products whose stock — available for use plus what is in transit to the warehouse — lasts under 70 days at the 90-day pace.
       const selling = live.filter((p) => !p.is_obsolete && here.has(p.sku) && (pace[market].get(p.sku) ?? 0) > 0);
-      const days = (sku: string) => (here.get(sku)!.available + here.get(sku)!.onOrder) / pace[market].get(sku)!;
+      const days = (sku: string) => (here.get(sku)!.available + here.get(sku)!.inTransit) / pace[market].get(sku)!;
       for (const [key, inGroup] of Object.entries(DOI_GROUP)) if (keys.has(key)) put(key, market, thisColumn, selling.filter((p) => inGroup(p) && days(p.sku) < DOI_DAYS).length);
       if (keys.has("ops_inventory_excess") || keys.has("ops_obsolete_value")) {
         const costs = await t.costsBySku(odoo, COMPANY[market], live.map((p) => p.sku));
