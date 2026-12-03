@@ -98,6 +98,7 @@ const REASONS = [
   { key: 'sold_out', label: () => 'Sold out, no price on the page', meaning: () => 'The store shows the product sold out, without a price.' },
   { key: 'sold_out_no_stock', label: () => 'Sold out on the store, none in our warehouse', meaning: (cfg) => `The store shows the product sold out and our own warehouse in ${countryOf(cfg)} has no units either: there is nothing to sell, so its price is not compared. A product sold out on the store while we have units still counts.` },
   { key: 'no_price', label: () => 'Read without a price', meaning: () => 'The page showed no price when it was read, or it has not been read yet.' },
+  { key: 'no_price_on_file', label: () => 'On the store, no price to compare', meaning: () => 'The product is listed on the store, and the store gives no price for it: Walmart Canada shows a price only through a promotion, so a product outside every promotion has nothing to compare.' },
 ];
 
 const currencyOf = (cfg) => cfg.currency ?? (cfg.priceField.endsWith('usd') ? 'USD' : 'CAD');
@@ -276,7 +277,7 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
       }] : []),
       ...(leftRows.length ? [{
         title: 'Left out of the comparison',
-        note: 'Not price problems: they are in no count above. Each product is on the "Left out" sheet.',
+        note: `Not price problems: they are in no count above. Each product is on the "Left out" sheet. ${total + leftRows.length} products in all: ${total} compared, ${leftRows.length} left out.`,
         headers: ['Reason', 'Products'],
         formats: ['topic', 'count'],
         rows: REASONS.map((r) => [reasonLabel[r.key], leftOut.filter((e) => e.reason === r.key).length]).filter((r) => r[1] > 0),

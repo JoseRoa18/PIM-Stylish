@@ -519,9 +519,18 @@ function AlignmentOverview({ overview, site, onSelect }) {
           <div className="space-y-1">
             {group.keys.map((key) => {
               const t = ALIGN_TARGETS[key];
-              const { counts, parts, total, comparable, aligned, pct } = alignmentSummary(overview?.[key]);
+              const { counts, parts, total, comparable, aligned, pct, left, products } = alignmentSummary(overview?.[key], { page: t.kind === 'page' });
+              // "63/130" alone read as "only 130 products are listed" (user,
+              // 2026-12-03): a row also says how many products the channel
+              // holds, and what was not compared and why.
+              const held = counts && products > 0 ? `${products} product${products === 1 ? '' : 's'}` : null;
               const tooltip = counts
-                ? `${t.label} — ${parts.filter((p) => p.n > 0).map((p) => `${p.label}: ${p.n}`).join(' · ')}`
+                ? [
+                    `${t.label} — ${held ?? 'no products'}`,
+                    `${comparable} compared`,
+                    ...parts.filter((p) => p.n > 0).map((p) => `${p.label}: ${p.n}`),
+                    left.length ? `Not compared: ${left.map((l) => l.text).join(', ')}` : null,
+                  ].filter(Boolean).join(' · ')
                 : `${t.label} — ${t.kind === 'page' ? 'no prices read yet' : 'no saved report yet'}`;
               return (
                 <button
@@ -530,28 +539,45 @@ function AlignmentOverview({ overview, site, onSelect }) {
                   onClick={() => onSelect(key)}
                   aria-pressed={site === key}
                   title={tooltip}
-                  className={`w-full flex items-center gap-3 px-2.5 py-2 rounded-lg text-left transition-colors ${
+                  className={`w-full flex flex-col gap-1 px-2.5 py-2 rounded-lg text-left transition-colors ${
                     site === key ? 'bg-primary-container/25' : 'hover:bg-surface-container-low'
                   }`}
                 >
-                  <span className={`w-40 flex-shrink-0 truncate text-label-lg ${site === key ? 'text-on-surface font-semibold' : 'text-on-surface'}`}>
-                    {t.short}
-                    <span className="block text-label-md text-on-surface-variant font-normal">{t.priceShort}</span>
-                  </span>
-                  <span className="flex-1 flex h-2.5 rounded-full overflow-hidden bg-surface-container gap-[2px]" aria-hidden>
-                    {total > 0
-                      ? parts.filter((p) => p.n > 0).map((p) => (
-                          <span key={p.key} className={`${p.cls} h-full`} style={{ width: `${(p.n / total) * 100}%` }} />
-                        ))
-                      : <span className="h-full w-full bg-surface-container" />}
-                  </span>
-                  <span className="sr-only">{tooltip}</span>
-                  <span className="w-24 flex-shrink-0 text-right tabular-nums text-label-lg text-on-surface">
-                    {pct != null ? `${pct}%` : '—'}
-                    <span className="block text-label-md text-on-surface-variant font-normal">
-                      {counts ? (total > 0 ? `${aligned}/${comparable}` : 'nothing to compare') : !(overview && key in overview) ? 'loading…' : t.kind === 'page' ? 'not read yet' : 'no report'}
+                  {/* On a phone the bar takes its own line under the name and the numbers. */}
+                  <span className="flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-1.5">
+                    <span className={`flex-1 sm:flex-none sm:w-44 min-w-0 truncate text-label-lg ${site === key ? 'text-on-surface font-semibold' : 'text-on-surface'}`}>
+                      {t.short}
+                      {/* On a phone the total takes its own line: beside the price it was cut ("353 p…"). */}
+                      <span className="block truncate text-label-md text-on-surface-variant font-normal tabular-nums">
+                        {t.priceShort}
+                        {held && <><span className="hidden sm:inline"> · </span><span className="block sm:inline">{held}</span></>}
+                      </span>
+                    </span>
+                    <span className="order-last sm:order-none basis-full sm:basis-auto sm:flex-1 flex h-2.5 rounded-full overflow-hidden bg-surface-container gap-[2px]" aria-hidden>
+                      {total > 0
+                        ? parts.filter((p) => p.n > 0).map((p) => (
+                            <span key={p.key} className={`${p.cls} h-full`} style={{ width: `${(p.n / total) * 100}%` }} />
+                          ))
+                        : <span className="h-full w-full bg-surface-container" />}
+                    </span>
+                    <span className="sr-only">{`${pct != null ? `${pct}% aligned. ` : ''}${tooltip}`}</span>
+                    <span className="w-28 flex-shrink-0 text-right tabular-nums text-label-lg text-on-surface" aria-hidden>
+                      {pct != null ? `${pct}%` : '—'}
+                      <span className="block text-label-md text-on-surface-variant font-normal">
+                        {counts ? (total > 0 ? `${aligned}/${comparable} compared` : 'nothing to compare') : !(overview && key in overview) ? 'loading…' : t.kind === 'page' ? 'not read yet' : 'no report'}
+                      </span>
                     </span>
                   </span>
+                  {left.length > 0 && (
+                    <span className="block sm:pl-[11.75rem] text-label-md text-on-surface-variant font-normal tabular-nums" aria-hidden>
+                      Not compared:{' '}
+                      {left.map((l, i) => (
+                        <span key={l.key} className={l.key === 'readBeforeChange' ? 'text-on-surface font-medium' : undefined}>
+                          {i > 0 ? ' · ' : ''}{l.text}
+                        </span>
+                      ))}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -937,7 +963,9 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
           <p className="text-body-sm text-on-surface-variant">
             {cfg.kind === 'page'
               ? [
-                  `${result.total} products with a price read on the store's pages`,
+                  // How many products the store holds for the PIM, then how many of them were compared.
+                  `${alignmentSummary(result, { page: true }).products} products with a link to the store`,
+                  `${result.total} compared (a price read on the store's pages)`,
                   'expected prices as the PIM has them now',
                   result.notOnStore ? `${result.notOnStore} broken link${result.notOnStore === 1 ? '' : 's'} left out` : null,
                   result.otherProduct ? `${result.otherProduct} link${result.otherProduct === 1 ? '' : 's'} opening another product or finish left out` : null,
@@ -948,7 +976,14 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                   result.noPrice ? `${result.noPrice} read without a price` : null,
                   // Never when or how the pages are read (user, 2026-11-24: "son reglas internas del sistema").
                 ].filter(Boolean).join(' · ')
-              : `${result.total} products on the store · expected prices as the PIM has them now${result.notOnStore ? ` · ${result.notOnStore} not on the store, left out` : ''}`}
+              : [
+                  `${result.total + (result.noPriceOnFile ?? 0)} products on the store`,
+                  result.noPriceOnFile ? `${result.total} compared` : null,
+                  'expected prices as the PIM has them now',
+                  // Walmart Canada shows a price only through a promotion.
+                  result.noPriceOnFile ? `${result.noPriceOnFile} with no price to compare, left out` : null,
+                  result.notOnStore ? `${result.notOnStore} not on the store, left out` : null,
+                ].filter(Boolean).join(' · ')}
           </p>
 
           {result.total === 0 ? (

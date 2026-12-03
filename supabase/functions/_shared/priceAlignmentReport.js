@@ -387,6 +387,12 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
     };
 
     const results = [];
+    // Listed on the channel with no price on file: nothing to compare, but
+    // they ARE on the channel — counted (`noPriceOnFile`) and listed, so a
+    // screen can say how many products the channel holds and not only how
+    // many were compared (user, 2026-12-03: Walmart Canada read "157/157"
+    // with 290 products listed there).
+    const noPriceOnFile = [];
     for (const o of snapshot.results ?? []) {
       if (!baseBySku.has(o.sku)) continue; // channel SKU not in the PIM
       const base = baseBySku.get(o.sku) ?? null;
@@ -395,7 +401,7 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
       // that should be on promo and was read with none is a missing promo;
       // any other has no price to compare and stays out.
       const noPromo = o.price == null && o.discount_price == null;
-      if (noPromo && !(promo && o.promo_checked_at)) continue;
+      if (noPromo && !(promo && o.promo_checked_at)) { noPriceOnFile.push({ sku: o.sku, reason: 'no_price_on_file' }); continue; }
       const expected = promo?.price ?? base;
       const price = noPromo ? null : livePrice(o, promo);
       results.push({
@@ -412,7 +418,8 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
         price_diff: noPromo || priceOff(price, expected),
       });
     }
-    return classifySnapshot({ run_at: snapshot.run_at, results });
+    const report = classifySnapshot({ run_at: snapshot.run_at, results });
+    return { ...report, leftOut: [...report.leftOut, ...noPriceOnFile], noPriceOnFile: noPriceOnFile.length };
   }
 
   // Every store link's last reading, read ONCE for all the page targets of a
