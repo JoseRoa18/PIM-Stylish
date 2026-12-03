@@ -7,6 +7,7 @@ import { getAppSetting } from '@/features/settings/api/appSettings';
 import { batchTicker } from '../lib/fileProgress';
 import { pastDaysProblem, pastMonthProblem } from '../lib/promoDays';
 import { discountFor, STYLISH_CHANNELS } from '../lib/stylishDiscount';
+import { scheduledDiscountClears } from '../lib/bestBuyFix';
 
 /**
  * Monthly promotions. Promo prices come from the user's official lists (one
@@ -974,15 +975,60 @@ export async function removePromotionPrice(rowId) {
   if (error) throw error;
 }
 
-export async function deletePromotion(promotionId) {
+/**
+ * The discounts a monthly promotion scheduled on Best Buy, taken off — before
+ * the promotion is deleted, while the PIM still knows what it sent
+ * (`scheduledDiscountClears`). Nothing to send is an outcome, not an error.
+ * When Best Buy cannot be reached it throws, and the promotion is NOT
+ * deleted: deleted first, its discounts would stay on Best Buy with nothing
+ * in the PIM that knew of them (2026-12-03: 14 offers sold under their MAP
+ * on a discount a promotion deleted three weeks before had scheduled).
+ * → { cleared, skipped?, import_id?, lines_in_error? }
+ */
+export async function clearBestBuySchedule(promotion, { task = null } = {}) {
+  const { lines, skipped } = scheduledDiscountClears(promotion);
+  if (!lines.length) return { cleared: 0, skipped };
+  const settings = await getAppSetting('promo_automation', {});
+  // Best Buy's sends are switched off in Settings: nothing is sent there, and the outcome says so.
+  if (settings.enabled === false || settings.bestbuy === false) return { cleared: 0, skipped: 'automation off', left: lines.length };
+  task?.step(`Taking ${lines.length} scheduled discount${lines.length === 1 ? '' : 's'} off Best Buy…`);
+  let res;
+  try {
+    res = await pushBestBuyPrices(lines);
+  } catch (err) {
+    // Every product of the schedule is switched off for Best Buy: the price function sends them nothing.
+    if (/excluded from Best Buy/i.test(err?.message ?? '')) return { cleared: 0, skipped: 'switched off for Best Buy' };
+    throw new Error(`Best Buy could not take off the ${lines.length} discount${lines.length === 1 ? '' : 's'} this promotion scheduled there, so it was not deleted — try again in a minute. (${err?.message ?? 'no answer'})`, { cause: err });
+  }
+  return { cleared: Math.max(0, (res?.pushed ?? lines.length) - (res?.lines_in_error ?? 0)), import_id: res?.import_id ?? null, lines_in_error: res?.lines_in_error ?? 0 };
+}
+
+/**
+ * Deletes a promotion with its price list. A monthly promotion's discounts
+ * on Best Buy come off first (`clearBestBuySchedule`); a deal's prices on the
+ * stores are taken back by their own automations once the deal is gone.
+ * → { bestBuy } — what happened on Best Buy, for the page's message.
+ */
+export async function deletePromotion(promotionId, { task = null } = {}) {
+  const { data: promo, error: readErr } = await supabase
+    .from('promotions')
+    .select('id, name, kind, bb_schedule')
+    .eq('id', promotionId)
+    .maybeSingle();
+  if (readErr) throw readErr;
+  const bestBuy = promo ? await clearBestBuySchedule(promo, { task }) : { cleared: 0 };
   const { error } = await supabase.from('promotions').delete().eq('id', promotionId);
   if (error) throw error;
   logActivity({
     action: 'delete',
     entityType: 'promotion',
     entityId: String(promotionId),
-    summary: `Deleted promotion #${promotionId}`,
+    summary: `Deleted promotion #${promotionId}${promo?.name ? ` "${promo.name}"` : ''}` +
+      (bestBuy.cleared ? ` — the ${bestBuy.cleared} discount${bestBuy.cleared === 1 ? '' : 's'} it had scheduled on Best Buy taken off` : '') +
+      (bestBuy.skipped === 'automation off' ? ` — Best Buy's sends are off in Settings: its ${bestBuy.left} scheduled discount${bestBuy.left === 1 ? '' : 's'} stay there` : ''),
+    metadata: { name: promo?.name ?? null, kind: promo?.kind ?? null, bestbuy: bestBuy, ...(promo?.bb_schedule ? { bb_schedule: promo.bb_schedule } : {}) },
   });
+  return { bestBuy };
 }
 
 /**

@@ -83,12 +83,16 @@ import StylishDiscountFields, { PromoStylishDiscount } from '@/features/pricing/
 import { buildStylishDiscount, draftHasPrices, emptyStylishDraft, stylishMarkets } from '@/features/pricing/lib/stylishDraft';
 import { STYLISH_CHANNELS, discountFor, CUSTOMER_OFF } from '@/features/pricing/lib/stylishDiscount';
 import { goesToSinksDirect, sendSinksDirectDeals, sinksDirectLive, onSinksDirectSent, SINKS_DIRECT_SITE_OF } from '@/features/pricing/api/sinksDirectDeals';
+import { scheduledDiscountClears } from '@/features/pricing/lib/bestBuyFix';
 import { DEAL_API_CHANNELS, goesToApiChannels, channelDealsLive } from '@/features/pricing/api/channelDeals';
 import { OVERVIEW_SEGMENTS, alignmentSummary } from '@/features/pricing/lib/alignmentSummary';
 import { alignTiles, priceSide, PRICE_SIDE_LABEL } from '@/features/pricing/lib/alignmentTiles';
 import { TOLERANCE_FROM, TOLERANCE_HIGH, TOLERANCE_LOW } from '@/features/pricing/lib/priceTolerance';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { startTask } from '@/lib/taskProgress';
+
+// How many discounts a promotion scheduled on Best Buy come off when it is deleted.
+const bestBuyDiscounts = (promo) => scheduledDiscountClears(promo).lines.length;
 
 // A flash deal, MK event or peak season event made for a Sinks Direct store
 // goes on the store by itself (sinksdirect-deals, every 5 minutes). After a
@@ -2376,15 +2380,24 @@ function PromotionCard({ promo, canEdit, confirm, onChanged, open = false, onTog
                   label="Delete"
                   busy={busy === 'delete'}
                   onClick={() => run('delete', async () => {
-                    await deletePromotion(promo.id);
+                    // A monthly promotion's discounts on Best Buy come off first;
+                    // if Best Buy cannot be reached the promotion stays.
+                    const { bestBuy } = await deletePromotion(promo.id);
                     // What a deal put on a Sinks Direct store goes back now.
                     if (goesToSinksDirect(promo)) sendDealsNow(promo.name);
-                    return { text: 'Promotion deleted.' };
+                    const n = bestBuy?.cleared ?? 0;
+                    return {
+                      text: 'Promotion deleted.' +
+                        (n ? ` The ${n} discount${n === 1 ? '' : 's'} it had scheduled on Best Buy ${n === 1 ? 'was' : 'were'} taken off.` : '') +
+                        (bestBuy?.skipped === 'automation off' ? ` Best Buy's sends are off in Settings: the ${bestBuy.left} discount${bestBuy.left === 1 ? '' : 's'} it had scheduled there stay.` : ''),
+                    };
                   }, {
                     title: `Delete "${promo.name}"?`,
                     message: goesToSinksDirect(promo)
                       ? 'Removes the promotion and its price list. Its products on Sinks Direct go back to their regular prices.'
-                      : 'Removes the promotion and its price list. Product pricing is not touched.',
+                      : bestBuyDiscounts(promo)
+                        ? `Removes the promotion and its price list. The ${bestBuyDiscounts(promo)} discount${bestBuyDiscounts(promo) === 1 ? '' : 's'} it scheduled on Best Buy ${bestBuyDiscounts(promo) === 1 ? 'is' : 'are'} taken off.`
+                        : 'Removes the promotion and its price list. Product pricing is not touched.',
                     confirmLabel: 'Delete',
                     destructive: true,
                   })}
