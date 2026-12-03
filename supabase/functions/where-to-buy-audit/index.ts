@@ -838,12 +838,20 @@ async function writeQueue(skus: string[]) {
     body: JSON.stringify({ key: QUEUE_KEY, value: { skus }, updated_at: new Date().toISOString() }),
   });
 }
+// The queue is one stored list, read and then written: two calls adding at
+// the same moment (two chains since 2026-12-02, and the publish job taking
+// products off it) could lose one's products. So an addition is read back a
+// moment later and made again while a product of it is missing.
 async function enqueuePublish(skus: string[]) {
   if (!skus.length) return;
-  const q = new Set(await readQueue());
-  const before = q.size;
-  for (const s of skus) q.add(s);
-  if (q.size !== before) await writeQueue([...q]);
+  for (let round = 0; round < 3; round++) {
+    const q = new Set(await readQueue());
+    const before = q.size;
+    for (const s of skus) q.add(s);
+    if (q.size === before) return;
+    await writeQueue([...q]);
+    await new Promise((ok) => setTimeout(ok, 400 + round * 300));
+  }
 }
 // Write a few queued products; the ones Wix or the clock put off stay queued.
 async function drainPublishQueue(deadline: number) {
@@ -1021,8 +1029,38 @@ function judgePage(status: number | null, body: string, row: DueRow, via: Method
 // them): 20 pages at a time per call (each store at most 2), and after a
 // rate-limit answer every lane waits 20 s. A link the limit turned away is
 // tried again soon, not counted as a failure.
-const brightData = { inFlight: 0, coolUntil: 0, limited: 0 };
+const brightData = { inFlight: { a: 0, b: 0 }, coolUntil: 0, limited: 0 };
 const BD_MAX_IN_FLIGHT = 20;
+// Two chains read the links since 2026-12-02 (user, asked whether the reads
+// could go faster: "Sí, hazlo y despliega" — "las lecturas son en la
+// madrugada, recuerda"). The 20 pages at a time were the whole check's: with
+// every store due — the 1 AM passes, a re-read after an outage — the stores
+// shared them, each at half the pace its own three lanes allow, and reading
+// everything took about two hours. Now the stores of LANE_B have a chain of
+// their own (cron where-to-buy-check-b, body lane "b"), with its own 20; the
+// first chain keeps every other store. A store's own pace is as it was (three
+// at a time, UNLOCKER_PER_HOST a call), so no store sees more of us at once
+// than it already could.
+//   - In the second chain: stores Bright Data opens by itself, with no
+//     scraper behind them. Not Rona (its service is one failure away from
+//     Bright Data's brake: one chain), not Lowe's (its scraper's jobs go as
+//     one batch a call), not the stores ScraperAPI opens first (its plan
+//     takes 10 requests at a time, and its credits are paced by the day), and
+//     nothing the server opens itself (one paced lane a host).
+//   - The first chain reads everything, as before, whenever the second one
+//     has not finished a call in LANE_ALIVE_MS (its job removed, or failing):
+//     LANE_KEY holds when it last did. Removing the job is the way back.
+//   - The counts are kept by group of stores, not by call: two calls may
+//     share an instance of the function or not, and either way each group has
+//     its own 20 (ScraperAPI: 7 and 3 of its 10). With one chain it is 20 in
+//     all, as it was.
+const LANE_B = new Set(["wayfair_us", "wayfair_ca", "amazon_us", "amazon_ca", "homedepot_us"]);
+const LANE_KEY = "where_to_buy_lane_b";
+const LANE_ALIVE_MS = 25 * 60e3;
+type Lane = "a" | "b";
+const laneOf = (retailer: string): Lane => (LANE_B.has(retailer) ? "b" : "a");
+let twoChains = false; // set by each check of the chains (not by a read a person asked for)
+const bdBusy = (g: Lane) => (twoChains ? brightData.inFlight[g] : brightData.inFlight.a + brightData.inFlight.b) >= BD_MAX_IN_FLIGHT;
 const RONA_SERVICE_MS = 25000; // Rona's item service answers in ~8 s through the unlocker
 const RATE_LIMIT_RE = /rate limit/i;
 // What the unlocker said about a page it did not deliver: its sentence with
@@ -1191,14 +1229,14 @@ type RonaAnswer = { body: string } | { stop: RonaStop } | null;
  */
 async function ronaAsk(url: string, stopAt: number, stop: AbortSignal, why: (reason: string) => void): Promise<RonaAnswer> {
   // A free place among the requests in flight, and the rate limit's pause over, as for any page (brightDataNow).
-  while (Date.now() < ronaHoldUntil || brightData.inFlight >= BD_MAX_IN_FLIGHT || Date.now() < brightData.coolUntil) {
+  while (Date.now() < ronaHoldUntil || bdBusy("a") || Date.now() < brightData.coolUntil) {
     if (stop.aborted) return null;
     if (Date.now() < ronaHoldUntil) return { stop: "throttled" };
     if (Date.now() + 8000 > stopAt) return { stop: Date.now() < brightData.coolUntil ? "limited" : "busy" };
     await new Promise((ok) => setTimeout(ok, 500));
   }
   if (stop.aborted) return null;
-  brightData.inFlight += 1;
+  brightData.inFlight.a += 1;
   try {
     const r = await fetch("https://api.brightdata.com/request", {
       method: "POST",
@@ -1221,7 +1259,7 @@ async function ronaAsk(url: string, stopAt: number, stop: AbortSignal, why: (rea
     if ((e as Error).name === "TimeoutError") why("no answer in time");
     else if (!stop.aborted) why((e as Error).message.slice(0, 60));
     return null;
-  } finally { brightData.inFlight -= 1; }
+  } finally { brightData.inFlight.a -= 1; }
 }
 /** One address asked twice at most (see above): the first body `accept` takes, Bright Data's word to wait, or null. */
 function ronaHedged(url: string, accept: (body: string) => boolean, stopAt: number, stop: AbortSignal, why: (reason: string) => void): Promise<RonaAnswer> {
@@ -1285,11 +1323,12 @@ async function ronaByService(row: DueRow, deadline: number, why: string[] = []):
 
 // One request that waits for the page: Bright Data cuts it at 60 seconds.
 async function brightDataNow(row: DueRow, deadline: number): Promise<Outcome> {
-  while (brightData.inFlight >= BD_MAX_IN_FLIGHT || Date.now() < brightData.coolUntil) {
+  const group = laneOf(row.retailer);
+  while (bdBusy(group) || Date.now() < brightData.coolUntil) {
     if (Date.now() + METHOD_MS.brightdata > deadline) return { kind: "later", via: "brightdata" };
     await new Promise((ok) => setTimeout(ok, 500));
   }
-  brightData.inFlight += 1;
+  brightData.inFlight[group] += 1;
   try {
     const r = await fetch("https://api.brightdata.com/request", {
       method: "POST",
@@ -1297,14 +1336,15 @@ async function brightDataNow(row: DueRow, deadline: number): Promise<Outcome> {
       body: JSON.stringify({ zone: BRIGHTDATA_ZONE, url: asUri(row.url), format: "json" }),
       signal: AbortSignal.timeout(65000),
     });
-    if (r.status === 429) { brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; return { kind: "later", via: "brightdata" }; }
+    // The rate limit puts the link off, no miss — with a word of why, so the day's tally counts it (noteMisses).
+    if (r.status === 429) { brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; return { kind: "later", via: "brightdata", note: "Bright Data's rate limit" }; }
     if (!r.ok) return { kind: "none", via: "brightdata", note: `HTTP ${r.status} from the service`, refused: r.status < 500 };
     const j = await r.json() as { status_code?: number; headers?: Record<string, string>; body?: string };
-    if (RATE_LIMIT_RE.test(j.headers?.["x-brd-error"] ?? "")) { brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; return { kind: "later", via: "brightdata" }; }
+    if (RATE_LIMIT_RE.test(j.headers?.["x-brd-error"] ?? "")) { brightData.limited += 1; brightData.coolUntil = Date.now() + 20000; return { kind: "later", via: "brightdata", note: "Bright Data's rate limit" }; }
     return await unlocked(row, j.status_code ?? null, j.body ?? "", brdSaidIn(j.headers), deadline);
   } catch (e) {
     return { kind: "none", via: "brightdata", note: (e as Error).name === "TimeoutError" ? "no answer in 60 s" : (e as Error).message.slice(0, 80) };
-  } finally { brightData.inFlight -= 1; }
+  } finally { brightData.inFlight[group] -= 1; }
 }
 
 // ---------------------------------------------------------------- ask now, collect later
@@ -1440,7 +1480,12 @@ const SCRAPERAPI_BUDGET_KEY = "scraperapi_budget";
 const SCRAPERAPI_RESERVE = 1500;
 const SCRAPERAPI_OFF_DAY = 500;
 type ScraperBudget = { day: string; start: number; allowance: number; pass: boolean; passesLeft: number | null; renews: string | null };
-const scraperApi = { credits: 0, inFlight: 0, floor: 0, budget: null as ScraperBudget | null };
+const scraperApi = { credits: 0, inFlight: { a: 0, b: 0 }, floor: 0, budget: null as ScraperBudget | null };
+// The plan takes SCRAPERAPI_MAX_IN_FLIGHT requests at a time, whatever calls send them: with two chains (LANE_B) 7 and 3.
+const SCRAPERAPI_LANE_B_SHARE = 3;
+const saBusy = (g: Lane) => (twoChains
+  ? scraperApi.inFlight[g] >= (g === "b" ? SCRAPERAPI_LANE_B_SHARE : SCRAPERAPI_MAX_IN_FLIGHT - SCRAPERAPI_LANE_B_SHARE)
+  : scraperApi.inFlight.a + scraperApi.inFlight.b >= SCRAPERAPI_MAX_IN_FLIGHT);
 async function refreshScraperCredits() {
   scraperApi.credits = 0;
   scraperApi.floor = 0;
@@ -1495,12 +1540,13 @@ async function viaScraperApi(row: DueRow, deadline: number): Promise<Outcome> {
   const opt = SCRAPERAPI_OPTIONS[row.retailer] ?? { params: "", credits: 10 };
   if (scraperApi.credits < opt.credits + 15) return { kind: "none", via: "scraperapi", note: SCRAPERAPI_KEY ? "no credits left this month" : "not configured" };
   if (scraperApi.credits - opt.credits < scraperApi.floor) return { kind: "none", via: "scraperapi", note: "ScraperAPI's share for today is used — waits for the next pass" };
-  while (scraperApi.inFlight >= SCRAPERAPI_MAX_IN_FLIGHT) {
+  const group = laneOf(row.retailer);
+  while (saBusy(group)) {
     // A request must have its whole wait inside the call: one that cannot goes to the next call.
     if (Date.now() + METHOD_MS.scraperapi > deadline) return { kind: "later", via: "scraperapi" };
     await new Promise((ok) => setTimeout(ok, 500));
   }
-  scraperApi.inFlight += 1;
+  scraperApi.inFlight[group] += 1;
   scraperApi.credits -= opt.credits;
   try {
     const r = await fetch(`https://api.scraperapi.com/?api_key=${SCRAPERAPI_KEY}&url=${encodeURIComponent(asUri(url))}${opt.params}`, { signal: AbortSignal.timeout(SCRAPERAPI_WAIT_MS) });
@@ -1510,7 +1556,7 @@ async function viaScraperApi(row: DueRow, deadline: number): Promise<Outcome> {
     return judgePage(r.status, body, row, "scraperapi");
   } catch (e) {
     return { kind: "none", via: "scraperapi", note: (e as Error).name === "TimeoutError" ? `no answer in ${SCRAPERAPI_WAIT_MS / 1000} s` : (e as Error).message.slice(0, 80) };
-  } finally { scraperApi.inFlight -= 1; }
+  } finally { scraperApi.inFlight[group] -= 1; }
 }
 
 // Stores read through one of Bright Data's ready-made scrapers (Web Scraper
@@ -2136,11 +2182,40 @@ async function noteMisses(answers: Array<{ row: DueRow; o: Outcome }>) {
   }
 }
 
+// The second chain (LANE_B) notes each call it finishes; the first one reads
+// that at the start of its own and keeps to its stores only while the note is
+// fresh. A read that fails counts as no second chain: every store is read.
+async function secondChainSays() {
+  try {
+    await rest("app_settings?on_conflict=key", {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify({ key: LANE_KEY, value: { at: new Date().toISOString() }, updated_at: new Date().toISOString() }),
+    });
+  } catch (e) {
+    console.warn(`[where-to-buy] the second chain's note was not written: ${(e as Error).message}`);
+  }
+}
+async function secondChainAlive(): Promise<boolean> {
+  try {
+    const at = (await rest<Array<{ value: { at?: string } | null }>>(`app_settings?select=value&key=eq.${LANE_KEY}`))[0]?.value?.at;
+    return Boolean(at) && Date.now() - Date.parse(at!) < LANE_ALIVE_MS;
+  } catch { return false; }
+}
+
 // `skus` checks those products' links now, due or not (`dueOnly`: only the
-// due ones); with `retailer`, only their links to that store.
-async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean; retailer?: string } = {}) {
+// due ones); with `retailer`, only their links to that store. `lane`: the
+// chain the call belongs to (LANE_B).
+async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean; retailer?: string; lane?: Lane } = {}) {
   const started = Date.now();
   const deadline = started + BATCH_MS;
+  // Which chain this call belongs to, and whether the two are running (LANE_B):
+  // then each keeps to its own stores. A read a person asked for is neither.
+  const lane: Lane = !opts.skus?.length && opts.lane === "b" ? "b" : "a";
+  const split = opts.skus?.length ? false : lane === "b" || await secondChainAlive();
+  if (!opts.skus?.length) twoChains = split;
+  const mine = (retailers: string[]) => (split ? retailers.filter((r) => laneOf(r) === lane) : retailers);
+  const mineOnly = split ? `&retailer=${lane === "b" ? "" : "not."}${inList([...LANE_B])}` : "";
   // Due rows beyond a batch (or a host's share of it) wait for the next call.
   let leftDue = false;
   const pool = async (filter: string, order: string, depth: number, perHost: number, total: number) => {
@@ -2155,19 +2230,25 @@ async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean;
   // The pages asked of the unlocker earlier, the oldest first: collecting one
   // takes no lane of its store, so they are a pool of their own and the two
   // below take only links with no page on its way.
-  const laterDue = asked ? [] : await rest<DueRow[]>(`where_to_buy_links?select=${DUE_COLUMNS}&${dueFilter()}&job_id=like.${encodeURIComponent(LATER_PREFIX)}*&order=job_at.asc&limit=${LATER_POOL}`, { headers: { Prefer: "count=none" } });
+  const laterDue = asked ? [] : await rest<DueRow[]>(`where_to_buy_links?select=${DUE_COLUMNS}&${dueFilter()}&job_id=like.${encodeURIComponent(LATER_PREFIX)}*${mineOnly}&order=job_at.asc&limit=${LATER_POOL}`, { headers: { Prefer: "count=none" } });
   if (laterDue.length >= LATER_POOL) leftDue = true;
   const pooled = asked
     ? await rest<DueRow[]>(`where_to_buy_links?select=${DUE_COLUMNS}&sku=${inList(opts.skus!)}${opts.retailer ? `&retailer=eq.${encodeURIComponent(opts.retailer)}` : ""}&${opts.dueOnly ? dueFilter() : "url=not.is.null&verdict=not.in.(missing,manual)"}`, { headers: { Prefer: "count=none" } })
-    : [
-      ...laterDue,
-      ...await pool(`retailer=${inList(UNLOCKER_RETAILERS)}&job_id=is.null`, "verdict.desc,next_check_at.asc.nullsfirst", 1000, UNLOCKER_PER_HOST, UNLOCKER_BATCH),
-      ...await pool(`retailer=not.${inList([...UNLOCKER_RETAILERS, ...SCRAPER_RETAILERS])}&job_id=is.null`, "next_check_at.asc.nullsfirst", 1000, DIRECT_PER_HOST, opts.limit ?? DIRECT_BATCH),
-      // The scrapers' links: every due link of a store read only there, and
-      // of a store that keeps its scraper as the backup (Lowe's) only the
-      // ones whose turn it is — the others are the unlocker pool's.
-      ...(await rest<DueRow[]>(`where_to_buy_links?select=${DUE_COLUMNS}&${dueFilter()}&retailer=${inList(SCRAPER_RETAILERS)}&order=next_check_at.asc.nullsfirst&limit=${SCRAPER_POOL}`, { headers: { Prefer: "count=none" } })).filter(scraperTurn),
-    ];
+    : lane === "b"
+      // The second chain: its stores' pages on their way, and their links.
+      ? [
+        ...laterDue,
+        ...await pool(`retailer=${inList(mine(UNLOCKER_RETAILERS))}&job_id=is.null`, "verdict.desc,next_check_at.asc.nullsfirst", 1000, UNLOCKER_PER_HOST, UNLOCKER_BATCH),
+      ]
+      : [
+        ...laterDue,
+        ...await pool(`retailer=${inList(mine(UNLOCKER_RETAILERS))}&job_id=is.null`, "verdict.desc,next_check_at.asc.nullsfirst", 1000, UNLOCKER_PER_HOST, UNLOCKER_BATCH),
+        ...await pool(`retailer=not.${inList([...UNLOCKER_RETAILERS, ...SCRAPER_RETAILERS])}&job_id=is.null`, "next_check_at.asc.nullsfirst", 1000, DIRECT_PER_HOST, opts.limit ?? DIRECT_BATCH),
+        // The scrapers' links: every due link of a store read only there, and
+        // of a store that keeps its scraper as the backup (Lowe's) only the
+        // ones whose turn it is — the others are the unlocker pool's.
+        ...(await rest<DueRow[]>(`where_to_buy_links?select=${DUE_COLUMNS}&${dueFilter()}&retailer=${inList(SCRAPER_RETAILERS)}&order=next_check_at.asc.nullsfirst&limit=${SCRAPER_POOL}`, { headers: { Prefer: "count=none" } })).filter(scraperTurn),
+      ];
   // A backup-scraper link whose turn it is can come from both pools: once.
   const pooledIds = new Set<string>();
   const rows = pooled.filter((r) => !pooledIds.has(r.id) && pooledIds.add(r.id));
@@ -2292,7 +2373,10 @@ async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean;
   await noteMisses(answers);
   // A link that turned broken leaves its pages; one that answers again comes back.
   await enqueuePublish([...republish]);
-  const published = !opts.skus?.length && Date.now() + 20000 < deadline ? await drainPublishQueue(deadline) : null;
+  // The pages are written by the first chain (and by the publish job): one writer at a time.
+  const published = !opts.skus?.length && lane === "a" && Date.now() + 20000 < deadline ? await drainPublishQueue(deadline) : null;
+  // The second chain says it finished a call, so the first one leaves it its stores (secondChainAlive).
+  if (!opts.skus?.length && lane === "b") await secondChainSays();
   const morePending = !opts.skus?.length && (untouched.length > 0 || leftDue);
   return {
     published,
@@ -3173,12 +3257,12 @@ async function status() {
 // that still has due links fires the next one (fire-and-forget) until
 // nothing is due or MAX_CHAIN batches ran — a chain cut short (a deploy, a
 // runtime limit) is picked up by the next cron call. Overlapping chains skip each other's claimed links.
-function chainNext(chain: number) {
+function chainNext(chain: number, lane: Lane = "a") {
   if (!CRON_SECRET || chain >= MAX_CHAIN) return;
   const p = fetch(`${SUPABASE_URL}/functions/v1/where-to-buy-audit`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-cron-secret": CRON_SECRET },
-    body: JSON.stringify({ mode: "check", chain: chain + 1 }),
+    body: JSON.stringify({ mode: "check", chain: chain + 1, ...(lane === "b" ? { lane } : {}) }),
   }).then((r) => r.body?.cancel()).catch((e) => console.warn("[where-to-buy] chain failed:", (e as Error).message));
   // deno-lint-ignore no-explicit-any
   const rt = (globalThis as any).EdgeRuntime;
@@ -3551,8 +3635,9 @@ Deno.serve(async (req) => {
     }
     if (mode === "check") {
       const skus = Array.isArray(body.skus) ? body.skus.map((s: unknown) => String(s).trim()).filter(Boolean).slice(0, 20) : undefined;
-      const result = await check({ limit: body.limit, skus });
-      if (typeof body.chain === "number" && result.morePending && result.checked > 0) chainNext(body.chain);
+      const lane: Lane = body.lane === "b" ? "b" : "a";
+      const result = await check({ limit: body.limit, skus, lane });
+      if (typeof body.chain === "number" && result.morePending && result.checked > 0) chainNext(body.chain, lane);
       return json({ ok: true, chain: body.chain ?? null, ...result });
     }
     return json({ ok: true, ...(await status()) });
