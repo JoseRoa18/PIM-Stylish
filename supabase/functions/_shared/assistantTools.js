@@ -1188,7 +1188,9 @@ const priceRow = (r, status) => ({
   ...(r.unconfirmed ? { sku_not_confirmed_on_page: true } : {}),
   ...(r.in_stock === false ? { page_says: "sold out" } : {}),
   // Amazon without a featured offer: `live` is the new offer behind the button, not a price the page shows.
-  ...(r.buy_box ? { buy_box_lost: true, live_is: `the offer behind "See All Buying Options"${r.buy_box.seller ? `, sold by ${r.buy_box.seller}` : ""}: the page features no offer` } : {}),
+  ...(r.buy_box?.lost ? { buy_box_lost: true, live_is: `the offer behind "See All Buying Options"${r.buy_box.seller ? `, sold by ${r.buy_box.seller}` : ""}: the page features no offer` } : {}),
+  // Amazon featuring a used unit ("Buy Used"): `live` is that unit's price, the one the page shows.
+  ...(r.buy_box?.used ? { buy_used: true, live_is: `a used unit, the offer the page features (Buy Used${r.buy_box.condition ? `: ${r.buy_box.condition}` : ""}${r.buy_box.seller ? `, sold by ${r.buy_box.seller}` : ""}), not a new one` } : {}),
 });
 
 async function priceAlignment(ctx, input) {

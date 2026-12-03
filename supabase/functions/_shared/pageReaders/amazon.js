@@ -131,10 +131,30 @@ function readAmazon(html, url) {
   // summary), so they tell nothing apart. A visitor outside the store's country gets that same button for another
   // reason (the offers do not ship there): only a page read from inside the country can say.
   //   true = lost · false = not lost (its featured offer is there, or nobody can sell it) · null = this copy cannot tell
-  const buyBoxLost = foreignExit !== false ? null
+  //
+  // BUY USED (user, the same day: "es otro estatus como el buy box"): the offer Amazon features is a USED unit.
+  // The page then draws its "used only" buy box (id usedOnlyBuybox: "Buy Used: $50.99", the unit's condition in
+  // bold, "Sold by Warehouse Deals", its own Add to Cart with the id add-to-cart-button-ubb) and no Add to Cart
+  // of a new offer; the price under the title is that unit's. A buy box that offers both ("Buy new" / "Buy
+  // used" rows) features the new one and has no such box. Read by its ids, never by the words. Seen 2026-12-03
+  // on P-208's Amazon.ca page (B08RRV65RS: Used: Very Good, Warehouse Deals, fulfilled by Amazon, $50.99).
+  //   { condition, seller, shipsFrom } = the featured offer is a used unit · null = it is not, or cannot tell
+  // (The box holds blocks of its own — the delivery ones —, so it is cut by length, not at the next block.)
+  const usedAt = html.indexOf('<div id="usedOnlyBuybox"');
+  const usedBox = usedAt < 0 ? '' : html.slice(usedAt, usedAt + 9000);
+  const buyUsed = usedBox && !/id="add-to-cart-button"/.test(html) ? {
+    // The unit's condition is the bold line over its "Details" link ("Used: Very Good").
+    condition: clean(usedBox.match(/<strong>\s*([^<]{3,60}?)\s*<\/strong>(?=[\s\S]{0,900}?id="usedItemConditionInfoLink")/)?.[1]) || null,
+    seller: clean(usedBox.match(/id=['"]sellerProfileTriggerId['"][^>]*>([^<]*)/)?.[1]) || null,
+    shipsFrom: /id="SSOFpopoverLink_ubb"/.test(usedBox) ? 'Amazon' : null,
+  } : null;
+  // A featured offer on the page — a new one with its price and Add to Cart, or that used unit — is no lost
+  // Buy Box wherever the visitor is; only "lost" needs a visitor inside the store's country.
+  const featured = Boolean(buyUsed) || (Boolean(core) && /id="add-to-cart-button"/.test(html));
+  const buyBoxLost = featured ? false
+    : foreignExit !== false ? null
     : inStock === false ? false
-    : !core && /id="buybox-see-all-buying-choices"/.test(html) ? true
-    : core && /id="add-to-cart-button"/.test(html) ? false : null;
+    : !core && /id="buybox-see-all-buying-choices"/.test(html) ? true : null;
 
   // Each option is an ASIN of its own: amazon.<market>/dp/<ASIN>, named by its twister labels.
   const site = market === 'ca' ? 'https://www.amazon.ca' : market === 'us' ? 'https://www.amazon.com' : null;
@@ -146,7 +166,7 @@ function readAmazon(html, url) {
     ids, options, optionLinks, price: core?.amount ?? null, wasPrice: core?.was ?? null, currency: core ? currencyOf(core.text, cartCode, market) : null,
     inStock, itemId, movedFrom, source: ['details', core && `price:${core.block}`].filter(Boolean).join('+'),
     // Extra fields (not in the PageRead contract): the other options' ASINs, coupon, buy box seller, delivery place.
-    optionItemIds: others.map(([asin]) => asin), coupon, seller, deliverTo, foreignExit, buyBoxLost,
+    optionItemIds: others.map(([asin]) => asin), coupon, seller, deliverTo, foreignExit, buyBoxLost, buyUsed,
   };
 }
 

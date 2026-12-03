@@ -11,6 +11,16 @@
 // `offers` is null when the list could not be read that time; the column is
 // null for a page with its featured offer, and for every other store.
 //
+// BUY USED (user, the same day: "hay otra situación, y es el buy used … eso
+// es otro estatus como el buy box … el estatus prácticamente es buy used,
+// igual que el estatus de los buy box lost es buy box lost"). The page HAS a
+// featured offer, and it is a USED unit — Amazon's "Buy Used" box, most often
+// Warehouse Deals' — so the price the page shows is that unit's, normally far
+// under ours. The same column says it, in a shape of its own:
+//   { used: true, condition, seller, ships_from }
+// The price of such a page is the page's own (where_to_buy_links.price) and
+// is compared like any other; the mark says why it is what it is.
+//
 // Plain data in, plain data out: the page reader, the check, the Price
 // Alignment report and the screens all read the same shape from here.
 
@@ -24,6 +34,9 @@ export function amazonOffersUrl(pageUrl, itemId) {
 
 /** True when a link's reading (a where_to_buy_links row, or the report's entry of it) says the Buy Box is lost. */
 export const buyBoxLost = (reading) => reading?.buy_box?.lost === true;
+
+/** True when a link's reading (or the report's entry of it) says the page's featured offer is a USED unit. */
+export const buyUsed = (reading) => reading?.buy_box?.used === true;
 
 /** The offers behind a lost Buy Box, cheapest first with its delivery; [] when none was read. */
 export function buyBoxOffers(buyBox) {
@@ -101,6 +114,19 @@ export function buyBoxPriceText(buyBox, currency) {
   const offer = buyBoxOffer(buyBox);
   return offer ? amount(offer.price, offer.currency ?? currency ?? null) : '';
 }
+
+/**
+ * A Buy Used offer in words: "Used - Very Good · sold by Warehouse Deals ·
+ * ships from Amazon". '' when the column says nothing of a used offer.
+ */
+export function usedOfferText(buyBox) {
+  if (buyBox?.used !== true) return '';
+  const ships = buyBox.ships_from && buyBox.ships_from !== buyBox.seller ? `ships from ${buyBox.ships_from}` : null;
+  return [offerCondition(buyBox.condition) ?? 'Used', buyBox.seller ? `sold by ${buyBox.seller}` : null, ships].filter(Boolean).join(' · ');
+}
+
+/** What the Buy Box column of a row says, in one word: 'Lost', 'Used' or ''. */
+export const buyBoxWord = (buyBox) => (buyBox?.lost === true ? 'Lost' : buyBox?.used === true ? 'Used' : '');
 
 /** Every offer behind a lost Buy Box as one text (a cell of an Excel sheet, a tooltip). */
 export function offersText(buyBox, currency) {

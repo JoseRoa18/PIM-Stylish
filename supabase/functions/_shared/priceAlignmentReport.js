@@ -684,13 +684,22 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
         in_stock: r.in_stock,
         page_note: r.page_note,
         // The price above is not the page's own: it is this offer's, behind the button.
-        ...(boxOffer ? { buy_box: { lost: true, offers: r.buy_box.offers, seller: boxOffer.seller ?? null } } : {}),
+        // BUY USED (user, the same day: "es otro estatus como el buy box … de
+        // igual manera deberían marcarse como problemas, pero también debería
+        // hacerse el flag de que son buy used"): the page's featured offer is
+        // a used unit, so the price above — the page's own — is that unit's.
+        // It is compared like any other price, and the row says what it is.
+        ...(boxOffer ? { buy_box: { lost: true, offers: r.buy_box.offers, seller: boxOffer.seller ?? null } }
+          : r.buy_box?.used === true ? { buy_box: { used: true, condition: r.buy_box.condition ?? null, seller: r.buy_box.seller ?? null, ships_from: r.buy_box.ships_from ?? null } }
+          : {}),
       });
     }
     const report = classifySnapshot({ run_at: readTo, results });
-    // How many of the compared products are lost Buy Boxes (their offer was the price judged).
-    const buyBoxCompared = results.filter((x) => x.buy_box && !x.uncounted).length;
-    return { ...report, leftOut: [...report.leftOut, ...leftOut], readFrom, readTo, ...left, buyBoxCompared };
+    // How many of the compared products are lost Buy Boxes (their offer was the price judged), and how many
+    // show a used unit as their featured offer (its price was the one judged).
+    const buyBoxCompared = results.filter((x) => x.buy_box?.lost && !x.uncounted).length;
+    const buyUsed = results.filter((x) => x.buy_box?.used && !x.uncounted).length;
+    return { ...report, leftOut: [...report.leftOut, ...leftOut], readFrom, readTo, ...left, buyBoxCompared, buyUsed };
   }
 
   /**

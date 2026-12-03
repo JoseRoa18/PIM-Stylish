@@ -18,7 +18,7 @@
 import { alignmentSummary } from './alignmentSummary.js';
 import { alignTiles, priceSide, PRICE_SIDE_LABEL, regularPriceName } from './alignmentTiles.js';
 import { TOLERANCE_FROM, TOLERANCE_HIGH, TOLERANCE_LOW } from './priceTolerance.js';
-import { offersText } from './buyBox.js';
+import { offersText, usedOfferText, buyBoxWord } from './buyBox.js';
 
 export const NOT_TRACKED = 'Not tracked';
 
@@ -131,7 +131,7 @@ const WIDTHS = {
   'MAP Blue': 11, 'MAP Orange': 11, 'MAP Purple': 11, MSRP: 11,
   'Our Stock': 11, 'Sold 30 d': 9, 'Sold 90 d': 9,
   Page: 46, 'SKU Confirmed': 11, 'In Stock on the Store': 12, 'Page Note': 38, 'Buy Box': 9,
-  'Offers Behind the Buy Box': 70, 'Expected Price': 13,
+  'Offers Behind the Buy Box': 70, 'Featured Used Unit': 46, 'Expected Price': 13,
   Reason: 42, 'Page Shows': 16, 'Price Read': 11, Currency: 9,
 };
 
@@ -173,13 +173,24 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
   };
   // Amazon's lost Buy Boxes among the compared products: their price is the
   // offer's behind "See All Buying Options" (user, 2026-12-03), so the row says
-  // so and lists what is behind the button. The two columns exist only on a
-  // channel that has such a row.
-  const boxCompared = [...(report.problems ?? []), ...(report.aligned ?? [])].some((e) => e.buy_box);
-  const pageHeaders = [...PAGE_HEADERS, ...(boxCompared ? ['Buy Box', 'Offers Behind the Buy Box'] : [])];
+  // so and lists what is behind the button. And its Buy Used ("es otro estatus
+  // como el buy box"): the featured offer is a used unit, whose price is the
+  // one compared — the row says so and what the unit is. The columns exist only
+  // on a channel that has such a row.
+  const compared = [...(report.problems ?? []), ...(report.aligned ?? [])];
+  const boxCompared = compared.some((e) => e.buy_box?.lost);
+  const usedCompared = compared.some((e) => e.buy_box?.used);
+  const pageHeaders = [
+    ...PAGE_HEADERS,
+    ...(boxCompared || usedCompared ? ['Buy Box'] : []),
+    ...(boxCompared ? ['Offers Behind the Buy Box'] : []),
+    ...(usedCompared ? ['Featured Used Unit'] : []),
+  ];
   const pageCells = (e) => [
     e.url ?? '', e.url ? (e.unconfirmed ? 'No' : 'Yes') : '', yesNo(e.in_stock), e.page_note ?? '',
-    ...(boxCompared ? [e.buy_box ? 'Lost' : '', e.buy_box ? offersText(e.buy_box, currency) : ''] : []),
+    ...(boxCompared || usedCompared ? [buyBoxWord(e.buy_box)] : []),
+    ...(boxCompared ? [e.buy_box?.lost ? offersText(e.buy_box, currency) : ''] : []),
+    ...(usedCompared ? [usedOfferText(e.buy_box)] : []),
   ];
 
   // ---- the price sheets ----
@@ -368,9 +379,17 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
               : 'The store page the price was read on — only for a product outside every promotion: the store\'s connection gives no price for it, so its price is the one its page shows. Empty where the price came from the connection.'],
             ['SKU Confirmed', 'No = the page names no model the PIM can match to this SKU: the price is compared, but look at the page.'],
             ['In Stock on the Store', 'What the page said when it was read.'],
+            ...(boxCompared || usedCompared ? [
+              ['Buy Box', [
+                boxCompared ? `Lost = ${cfg.short} shows no featured offer for the product: a shopper has to open "See All Buying Options". The price under "${liveHeader}" is then the new offer's behind that button — ours when we have one there — and it is compared like any other price.` : null,
+                usedCompared ? `Used = the offer ${cfg.short} features is a used unit (its "Buy Used" box), so the price under "${liveHeader}" is that unit's. It is compared like any other price.` : null,
+              ].filter(Boolean).join(' ')],
+            ] : []),
             ...(boxCompared ? [
-              ['Buy Box', `Lost = ${cfg.short} shows no featured offer for the product: a shopper has to open "See All Buying Options". The price under "${liveHeader}" is then the new offer's behind that button — ours when we have one there — and it is compared like any other price.`],
               ['Offers Behind the Buy Box', 'Every offer behind that button: its price, its delivery charge, who sells it, who ships it, and its condition when it is not new.'],
+            ] : []),
+            ...(usedCompared ? [
+              ['Featured Used Unit', 'The used unit the page features: its condition, who sells it and who ships it.'],
             ] : []),
           ] : []),
         ],

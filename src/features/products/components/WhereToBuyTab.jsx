@@ -8,7 +8,7 @@ import { LINK_STATUS as STATUS, isWrong, linkStatusKey, priceText } from '../lib
 import { leftText } from '../lib/readEstimate';
 import { PAGE_STORE_KEYS, readingCounts } from '@/features/pricing/lib/pageStores';
 import { linkReviews, reviewsText } from '@/features/dashboard/lib/whereToBuy';
-import { buyBoxLost, buyBoxPriceText, offersText } from '@/features/pricing/lib/buyBox';
+import { buyBoxLost, buyBoxPriceText, offersText, buyUsed, usedOfferText } from '@/features/pricing/lib/buyBox';
 import { startTask } from '@/lib/taskProgress';
 
 // Product page → Where to Buy. The store links of the Stylish websites, owned
@@ -283,6 +283,10 @@ export default function WhereToBuyTab({ product }) {
                       // the row shows it where every other row shows the page's price (user,
                       // the same day: "muestra Buy Box lost, pero no muestra el precio").
                       const boxPrice = boxLost ? buyBoxPriceText(check.buy_box, check.currency ?? (r.market === 'us' ? 'USD' : 'CAD')) : '';
+                      // Amazon: the offer the page features is a used unit — a Buy Used (user,
+                      // the same day: "es otro estatus como el buy box"). The link is fine;
+                      // the price under the status is that unit's.
+                      const boxUsed = Boolean(saved && statusKey === 'ok' && buyUsed(check));
                       // The reason, who checked it and what the page showed sit
                       // behind the status (hover / screen reader), so every row
                       // keeps one line.
@@ -300,6 +304,7 @@ export default function WhereToBuyTab({ product }) {
                         check?.read_at && !isWrong(check) && check.page_model && check.sku_check === 'unknown' ? `The page shows model ${check.page_model} (not a PIM SKU) — check that it is ${product.sku}.` : null,
                         check?.page_note ? `On the page: ${check.page_note}.` : null,
                         boxLost ? `Buy Box lost: ${r.label} shows no featured offer. Behind “See All Buying Options”: ${offersText(check.buy_box, check.currency ?? (r.market === 'us' ? 'USD' : 'CAD'))}.` : null,
+                        boxUsed ? `Buy Used: the offer ${r.label} features is a used unit (${usedOfferText(check.buy_box)}), so the price on the page is that unit's.` : null,
                         price ? `Price on the page: ${price}${check.was_price != null ? ` (was ${check.currency === 'USD' ? '$' : 'C$'}${Number(check.was_price).toFixed(2)})` : ''}${check.in_stock === false ? ', sold out' : ''}${PAGE_STORE_KEYS.has(r.key) ? ' — Pricing → Price Alignment compares it with the MAP' : ''}` : null,
                         check?.verdict === 'broken' ? 'Not shown on the Stylish websites until it works again (fix the link or wait for the next check).' : null,
                       ].filter(Boolean).join('\n') : '';
@@ -365,6 +370,7 @@ export default function WhereToBuyTab({ product }) {
                                     was-price are in the status' detail). */}
                                 {(price || boxPrice) && <span className={`mt-0.5 text-label-md tabular-nums ${check.in_stock === false ? 'text-on-surface-variant line-through' : 'text-on-surface-variant'}`} aria-hidden="true">{price || boxPrice}</span>}
                                 {boxLost && <span className="mt-0.5 text-label-md font-medium text-on-surface whitespace-nowrap" aria-hidden="true">Buy Box lost</span>}
+                                {boxUsed && <span className="mt-0.5 text-label-md font-medium text-on-surface whitespace-nowrap" aria-hidden="true">Buy Used</span>}
                                 {detail && <span className="sr-only">. {detail}</span>}
                               </span>
                             ) : null}

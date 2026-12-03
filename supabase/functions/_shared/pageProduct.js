@@ -167,6 +167,13 @@ function clean(read) {
     // copy cannot tell (null); `buyBox` = the offers behind "See All Buying Options" once they were read.
     buyBoxLost: typeof read.buyBoxLost === "boolean" ? read.buyBoxLost : null,
     buyBox: read.buyBox ?? null,
+    // Amazon: the featured offer is a USED unit ("Buy Used") — its condition in Amazon's English words, who
+    // sells it and who ships it; null when the page features a new offer, or none.
+    buyUsed: read.buyUsed && typeof read.buyUsed === "object" ? {
+      condition: offerCondition(read.buyUsed.condition)?.slice(0, 40) ?? null,
+      seller: read.buyUsed.seller ? String(read.buyUsed.seller).slice(0, 80) : null,
+      ships_from: read.buyUsed.shipsFrom ? String(read.buyUsed.shipsFrom).slice(0, 80) : null,
+    } : null,
     subSku: read.subSku ? String(read.subSku).slice(0, 40) : null,
     reviewCount: Number.isInteger(read.reviewCount) && read.reviewCount >= 0 ? read.reviewCount : null,
     // The average out of 5, only next to a count of at least one review.

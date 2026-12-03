@@ -87,7 +87,7 @@ import { scheduledDiscountClears } from '@/features/pricing/lib/bestBuyFix';
 import { DEAL_API_CHANNELS, goesToApiChannels, channelDealsLive } from '@/features/pricing/api/channelDeals';
 import { OVERVIEW_SEGMENTS, alignmentSummary } from '@/features/pricing/lib/alignmentSummary';
 import { alignTiles, priceSide, PRICE_SIDE_LABEL } from '@/features/pricing/lib/alignmentTiles';
-import { buyBoxOffers, offerText, isOwnSeller } from '@/features/pricing/lib/buyBox';
+import { buyBoxOffers, offerText, isOwnSeller, usedOfferText } from '@/features/pricing/lib/buyBox';
 import { TOLERANCE_FROM, TOLERANCE_HIGH, TOLERANCE_LOW } from '@/features/pricing/lib/priceTolerance';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { startTask } from '@/lib/taskProgress';
@@ -972,6 +972,8 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                   // Amazon's lost Buy Boxes: compared by the offer behind the button; only one with no new offer read is left out.
                   result.buyBoxCompared ? `${result.buyBoxCompared} of the compared without the Buy Box (the offer behind “See All Buying Options” is the price compared)` : null,
                   result.buyBoxLost ? `${result.buyBoxLost} without the Buy Box and no new offer read, left out` : null,
+                  // Amazon's Buy Used: the featured offer is a used unit, and its price is the one compared.
+                  result.buyUsed ? `${result.buyUsed} of the compared with a used unit as the featured offer (Buy Used: that unit's price is the one compared)` : null,
                   result.noPrice ? `${result.noPrice} read without a price` : null,
                   // Never when or how the pages are read (user, 2026-11-24: "son reglas internas del sistema").
                 ].filter(Boolean).join(' · ')
@@ -1131,12 +1133,20 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                             {p.in_stock === false && (
                               <span className="ml-2 px-1.5 py-0.5 rounded text-label-md bg-surface-container text-on-surface-variant">Sold out</span>
                             )}
-                            {p.buy_box && (
+                            {p.buy_box?.lost && (
                               <span
                                 className="ml-2 px-1.5 py-0.5 rounded text-label-md bg-surface-container text-on-surface-variant whitespace-nowrap"
                                 title={`${cfg.short} shows no featured offer: the price is the offer's behind “See All Buying Options”${p.buy_box.seller ? `, sold by ${p.buy_box.seller}` : ''}`}
                               >
                                 Buy Box lost
+                              </span>
+                            )}
+                            {p.buy_box?.used && (
+                              <span
+                                className="ml-2 px-1.5 py-0.5 rounded text-label-md bg-surface-container text-on-surface-variant whitespace-nowrap"
+                                title={`${cfg.short} features a used unit: the price is that unit's (${usedOfferText(p.buy_box)})`}
+                              >
+                                Buy Used
                               </span>
                             )}
                             {p.page_note && (
@@ -1175,9 +1185,18 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
             cfg={cfg}
             money={money}
             entries={[
-              ...(result.problems ?? []).filter((p) => p.buy_box).map((p) => ({ sku: p.sku, url: p.url, offers: p.buy_box.offers, expected: p.expected, verdict: priceSide(p) })),
-              ...(result.aligned ?? []).filter((p) => p.buy_box).map((p) => ({ sku: p.sku, url: p.url, offers: p.buy_box.offers, expected: p.expected, verdict: 'ok' })),
+              ...(result.problems ?? []).filter((p) => p.buy_box?.lost).map((p) => ({ sku: p.sku, url: p.url, offers: p.buy_box.offers, expected: p.expected, verdict: priceSide(p) })),
+              ...(result.aligned ?? []).filter((p) => p.buy_box?.lost).map((p) => ({ sku: p.sku, url: p.url, offers: p.buy_box.offers, expected: p.expected, verdict: 'ok' })),
               ...(result.leftOut ?? []).filter((e) => e.reason === 'buy_box_lost').map((e) => ({ ...e, verdict: 'left' })),
+            ]}
+          />
+
+          <BuyUsedList
+            cfg={cfg}
+            money={money}
+            entries={[
+              ...(result.problems ?? []).filter((p) => p.buy_box?.used).map((p) => ({ sku: p.sku, url: p.url, live: p.live, used: p.buy_box, expected: p.expected, verdict: priceSide(p) })),
+              ...(result.aligned ?? []).filter((p) => p.buy_box?.used).map((p) => ({ sku: p.sku, url: p.url, live: p.live, used: p.buy_box, expected: p.expected, verdict: 'ok' })),
             ]}
           />
         </>
@@ -1247,6 +1266,74 @@ function BuyBoxLostList({ cfg, entries, money }) {
                       )
                       : <span className="text-on-surface-variant">The offers could not be read yet</span>}
                   </td>
+                  <td className="px-4 py-2 text-right tabular-nums font-semibold text-on-surface whitespace-nowrap">{e.expected != null ? money(e.expected) : '—'}</td>
+                  <td className="px-4 py-2 whitespace-nowrap">
+                    <span className={`inline-flex items-center gap-1 text-label-md font-medium ${verdict.cls}`}>
+                      {verdict.Icon && <verdict.Icon className="w-3.5 h-3.5" aria-hidden="true" />}
+                      {verdict.label}
+                    </span>
+                  </td>
+                  <td className="px-4 py-2 whitespace-nowrap">
+                    {e.url ? (
+                      <a href={e.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary underline underline-offset-2">
+                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                        Open
+                        <span className="sr-only"> the {cfg.short} page of {e.sku}</span>
+                      </a>
+                    ) : '—'}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// Amazon's Buy Used (user, 2026-12-03: "hay otra situación, y es el buy used …
+// eso es otro estatus como el buy box, pero ese estatus normalmente son
+// productos que están por debajo del precio. De igual manera deberían marcarse
+// como problemas, pero también debería hacerse el flag de que son buy used").
+// The page features a used unit — most often Warehouse Deals' — so the price
+// it shows is that unit's. It is compared like any other price, so it is in the
+// tiles and, when it is off, among the problems with its mark; this list says
+// which products they are, what the unit is and who sells it.
+function BuyUsedList({ cfg, entries, money }) {
+  if (!entries.length) return null;
+  const rows = [...entries].sort((a, b) => a.sku.localeCompare(b.sku));
+  const th = 'sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant px-4 py-2.5 font-medium';
+  return (
+    <div className="space-y-2">
+      <div>
+        <h3 className="text-title-md text-on-surface font-medium">Buy Used ({rows.length})</h3>
+        <p className="text-body-sm text-on-surface-variant mt-0.5">
+          {cfg.short} features a used unit for these products — its “Buy Used” box — so the price the page shows is that unit’s. It is compared with the expected price, like any other price.
+        </p>
+      </div>
+      <div className="relative overflow-auto max-h-[50vh] rounded-xl border border-outline-variant" data-lenis-prevent tabIndex={0}>
+        <table className="w-full text-body-sm">
+          <thead>
+            <tr className="text-on-surface-variant text-label-md">
+              <th className={`${th} text-left`}>SKU</th>
+              <th className={`${th} text-right`}>Used price</th>
+              <th className={`${th} text-left`}>The used unit</th>
+              <th className={`${th} text-right`}>Expected</th>
+              <th className={`${th} text-left`}>Compared</th>
+              <th className={`${th} text-left`}>Page</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((e) => {
+              const verdict = BOX_VERDICT[e.verdict] ?? BOX_VERDICT.left;
+              return (
+                <tr key={e.sku} className="border-t border-outline-variant/40 odd:bg-surface-container-low/30 align-top">
+                  <td className="px-4 py-2">
+                    <Link to={`/catalog/${e.sku}`} className="inline-block py-[3px] -my-[3px] font-mono text-on-surface hover:text-primary hover:underline">{e.sku}</Link>
+                  </td>
+                  <td className="px-4 py-2 text-right tabular-nums text-on-surface whitespace-nowrap">{e.live != null ? money(e.live) : '—'}</td>
+                  <td className="px-4 py-2 text-on-surface">{usedOfferText(e.used)}</td>
                   <td className="px-4 py-2 text-right tabular-nums font-semibold text-on-surface whitespace-nowrap">{e.expected != null ? money(e.expected) : '—'}</td>
                   <td className="px-4 py-2 whitespace-nowrap">
                     <span className={`inline-flex items-center gap-1 text-label-md font-medium ${verdict.cls}`}>

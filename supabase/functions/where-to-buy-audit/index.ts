@@ -111,6 +111,9 @@
 // 2026-12-03 — _shared/buyBox.js): the link stays OK and on the websites, its
 // row keeps `buy_box` = { lost, offers } — the offers behind "See All Buying
 // Options", read with one more request in the link's turn (`unlocked`).
+// A page whose featured offer is a USED unit is a BUY USED (the same day): the
+// link stays OK, its price is that unit's, and the row keeps `buy_box` =
+// { used, condition, seller, ships_from }.
 //
 // Auth: `x-cron-secret` (cron) or a signed-in user's JWT. Deployed with
 // --no-verify-jwt so the cron call (no JWT) reaches the handler.
@@ -362,12 +365,14 @@ interface Reading {
   review_count?: number | null;
   rating?: number | null;
   // Amazon: the page shows no featured offer — a lost Buy Box — with the
-  // offers behind "See All Buying Options" (_shared/buyBox.js). null = the
-  // page has its featured offer; kept when a copy of the page cannot tell.
-  buy_box?: BuyBox | null;
+  // offers behind "See All Buying Options" (_shared/buyBox.js) —, or its
+  // featured offer is a used unit, a Buy Used. null = the page features a new
+  // offer; kept when a copy of the page cannot tell.
+  buy_box?: BuyBox | BuyUsed | null;
 }
 interface BuyBoxOffer { price: number; currency: string | null; delivery: number | null; seller: string | null; ships_from: string | null; condition: string | null }
 interface BuyBox { lost: true; offers: BuyBoxOffer[] | null }
+interface BuyUsed { used: true; condition: string | null; seller: string | null; ships_from: string | null }
 const NO_READING: Reading = { page_model: null, page_item_id: null, sku_check: null, page_note: null, price: null, was_price: null, currency: null, in_stock: null, read_at: null, page_options: null, review_count: null, rating: null, buy_box: null };
 interface Row extends Reading {
   site: string; sku: string; wix_product_id: string | null; section: string; market: string | null;
@@ -954,6 +959,8 @@ interface PageRead {
   movedFrom?: string | null;
   // Amazon's Buy Box (pageProduct.js): lost / not lost / this copy cannot tell, and the offers behind it.
   buyBoxLost?: boolean | null; buyBox?: BuyBox | null;
+  // Amazon: the featured offer is a used unit (Buy Used).
+  buyUsed?: { condition: string | null; seller: string | null; ships_from: string | null } | null;
 }
 // `refused`: the service itself turned the request down (a bad address) — asking again changes nothing.
 // `fromService`: the reading is the store's item service's, not a page's (Rona, ronaByService).
@@ -2013,8 +2020,11 @@ function readingFor(o: Judged, now: string): Partial<Reading> {
     page_model: o.check?.model ?? o.page.ids[0] ?? null, page_item_id: o.page.itemId, sku_check: o.check?.check ?? null, page_note: o.page.note,
     page_options: o.page.optionLinks?.length ? o.page.optionLinks : null,
     ...(o.page.reviewCount != null ? { review_count: o.page.reviewCount, rating: o.page.rating ?? null } : {}),
-    // Amazon's Buy Box: lost (with its offers when the panel was read), back, or — a copy that cannot tell — as it was.
-    ...(o.page.buyBoxLost === true ? { buy_box: { lost: true as const, offers: o.page.buyBox?.offers ?? null } } : o.page.buyBoxLost === false ? { buy_box: null } : {}),
+    // Amazon's Buy Box: lost (with its offers when the panel was read), a used unit featured (Buy Used), a new
+    // offer featured, or — a copy that cannot tell — as it was.
+    ...(o.page.buyBoxLost === true ? { buy_box: { lost: true as const, offers: o.page.buyBox?.offers ?? null } }
+      : o.page.buyUsed ? { buy_box: { used: true as const, condition: o.page.buyUsed.condition ?? null, seller: o.page.buyUsed.seller ?? null, ships_from: o.page.buyUsed.ships_from ?? null } }
+      : o.page.buyBoxLost === false ? { buy_box: null } : {}),
   };
   if (o.priceBlind) return model; // the last price read stays as it was
   return { ...model, price: o.page.price, was_price: o.page.wasPrice, currency: o.page.currency, in_stock: o.page.inStock, read_at: now };
