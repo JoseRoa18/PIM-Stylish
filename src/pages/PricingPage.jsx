@@ -520,10 +520,14 @@ function AlignmentOverview({ overview, site, onSelect }) {
           <div className="space-y-1">
             {group.keys.map((key) => {
               const t = ALIGN_TARGETS[key];
-              const { counts, parts, total, comparable, aligned, pct, left, products } = alignmentSummary(overview?.[key], { page: t.kind === 'page' });
-              // "63/130" alone read as "only 130 products are listed" (user,
-              // 2026-12-03): a row also says how many products the channel
-              // holds, and what was not compared and why.
+              const { counts, parts, total, comparable, pct, left, products } = alignmentSummary(overview?.[key], { page: t.kind === 'page' });
+              // A row's ratio is the products COMPARED over every product the
+              // channel holds ("130/357 compared"). "63/130" (aligned over
+              // compared) read as "only 130 products are listed", and a line
+              // of what was not compared under each bar was too much to read
+              // (user, 2026-12-03: "es mejor que salga los comparados / el
+              // universo total"). Why the others were not compared is in the
+              // tooltip and in the chosen channel's own line under its tiles.
               const held = counts && products > 0 ? `${products} product${products === 1 ? '' : 's'}` : null;
               const tooltip = counts
                 ? [
@@ -540,45 +544,29 @@ function AlignmentOverview({ overview, site, onSelect }) {
                   onClick={() => onSelect(key)}
                   aria-pressed={site === key}
                   title={tooltip}
-                  className={`w-full flex flex-col gap-1 px-2.5 py-2 rounded-lg text-left transition-colors ${
+                  className={`w-full flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-1.5 px-2.5 py-2 rounded-lg text-left transition-colors ${
                     site === key ? 'bg-primary-container/25' : 'hover:bg-surface-container-low'
                   }`}
                 >
                   {/* On a phone the bar takes its own line under the name and the numbers. */}
-                  <span className="flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-1.5">
-                    <span className={`flex-1 sm:flex-none sm:w-44 min-w-0 truncate text-label-lg ${site === key ? 'text-on-surface font-semibold' : 'text-on-surface'}`}>
-                      {t.short}
-                      {/* On a phone the total takes its own line: beside the price it was cut ("353 p…"). */}
-                      <span className="block truncate text-label-md text-on-surface-variant font-normal tabular-nums">
-                        {t.priceShort}
-                        {held && <><span className="hidden sm:inline"> · </span><span className="block sm:inline">{held}</span></>}
-                      </span>
-                    </span>
-                    <span className="order-last sm:order-none basis-full sm:basis-auto sm:flex-1 flex h-2.5 rounded-full overflow-hidden bg-surface-container gap-[2px]" aria-hidden>
-                      {total > 0
-                        ? parts.filter((p) => p.n > 0).map((p) => (
-                            <span key={p.key} className={`${p.cls} h-full`} style={{ width: `${(p.n / total) * 100}%` }} />
-                          ))
-                        : <span className="h-full w-full bg-surface-container" />}
-                    </span>
-                    <span className="sr-only">{`${pct != null ? `${pct}% aligned. ` : ''}${tooltip}`}</span>
-                    <span className="w-28 flex-shrink-0 text-right tabular-nums text-label-lg text-on-surface" aria-hidden>
-                      {pct != null ? `${pct}%` : '—'}
-                      <span className="block text-label-md text-on-surface-variant font-normal">
-                        {counts ? (total > 0 ? `${aligned}/${comparable} compared` : 'nothing to compare') : !(overview && key in overview) ? 'loading…' : t.kind === 'page' ? 'not read yet' : 'no report'}
-                      </span>
+                  <span className={`flex-1 sm:flex-none sm:w-44 min-w-0 truncate text-label-lg ${site === key ? 'text-on-surface font-semibold' : 'text-on-surface'}`}>
+                    {t.short}
+                    <span className="block truncate text-label-md text-on-surface-variant font-normal">{t.priceShort}</span>
+                  </span>
+                  <span className="order-last sm:order-none basis-full sm:basis-auto sm:flex-1 flex h-2.5 rounded-full overflow-hidden bg-surface-container gap-[2px]" aria-hidden>
+                    {total > 0
+                      ? parts.filter((p) => p.n > 0).map((p) => (
+                          <span key={p.key} className={`${p.cls} h-full`} style={{ width: `${(p.n / total) * 100}%` }} />
+                        ))
+                      : <span className="h-full w-full bg-surface-container" />}
+                  </span>
+                  <span className="sr-only">{`${pct != null ? `${pct}% aligned. ` : ''}${tooltip}`}</span>
+                  <span className="w-28 flex-shrink-0 text-right tabular-nums text-label-lg text-on-surface" aria-hidden>
+                    {pct != null ? `${pct}%` : '—'}
+                    <span className="block text-label-md text-on-surface-variant font-normal">
+                      {counts ? (products > 0 ? `${comparable}/${products} compared` : 'nothing to compare') : !(overview && key in overview) ? 'loading…' : t.kind === 'page' ? 'not read yet' : 'no report'}
                     </span>
                   </span>
-                  {left.length > 0 && (
-                    <span className="block sm:pl-[11.75rem] text-label-md text-on-surface-variant font-normal tabular-nums" aria-hidden>
-                      Not compared:{' '}
-                      {left.map((l, i) => (
-                        <span key={l.key} className={l.key === 'readBeforeChange' ? 'text-on-surface font-medium' : undefined}>
-                          {i > 0 ? ' · ' : ''}{l.text}
-                        </span>
-                      ))}
-                    </span>
-                  )}
                 </button>
               );
             })}

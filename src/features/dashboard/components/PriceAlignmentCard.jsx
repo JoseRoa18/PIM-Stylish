@@ -110,10 +110,11 @@ export default function PriceAlignmentCard() {
                 <div key={g.key} className={g.heading ? 'border-t border-outline-variant/60 pt-2' : ''}>
                   {g.heading && <p className="px-6 pb-1 text-label-md text-on-surface-variant">{g.heading}</p>}
                   <ul className="px-4 pb-4 space-y-0.5" aria-label={g.heading ?? 'Channels'}>
-                    {g.list.map(({ key, target, counts, parts, total, comparable: rowComparable, aligned: rowAligned, pct, left, products, waiting }) => {
-                      // The channel's products, then what was compared and
-                      // what was not: "63/130" alone read as "only 130
-                      // products are listed" (user, 2026-12-03).
+                    {g.list.map(({ key, target, counts, parts, total, comparable: rowComparable, pct, left, products }) => {
+                      // A row's ratio is the products compared over every
+                      // product the channel holds, as on the Pricing page
+                      // (user, 2026-12-03: "los comparados / el universo
+                      // total"); what was not compared is in the tooltip.
                       const held = counts && products > 0 ? `${products} product${products === 1 ? '' : 's'}` : null;
                       const breakdown = counts
                         ? [
@@ -129,34 +130,26 @@ export default function PriceAlignmentCard() {
                             to="/pricing"
                             state={{ pricingTab: 'alignment', alignSite: key }}
                             title={`${target.label} — ${breakdown}`}
-                            className="flex flex-col gap-0.5 px-2 py-2 rounded-lg hover:bg-surface-container-low transition-colors"
+                            className="flex items-center gap-3 px-2 py-2 rounded-lg hover:bg-surface-container-low transition-colors"
                           >
-                            <span className="flex items-center gap-3">
-                              <span className="w-32 flex-shrink-0 truncate text-label-lg text-on-surface">
-                                {target.short}
-                                <span className="block truncate text-label-md text-on-surface-variant font-normal">{target.priceShort}</span>
-                              </span>
-                              <span className="flex-1 flex h-2.5 rounded-full overflow-hidden bg-surface-container gap-[2px]" aria-hidden="true">
-                                {total > 0
-                                  ? parts.filter((p) => p.n > 0).map((p) => (
-                                      <span key={p.key} className={`${p.cls} h-full`} style={{ width: `${(p.n / total) * 100}%` }} />
-                                    ))
-                                  : <span className="h-full w-full bg-surface-container" />}
-                              </span>
-                              <span className="sr-only">{`${pct != null ? `${pct}% aligned. ` : ''}${breakdown}`}</span>
-                              <span className="w-16 flex-shrink-0 text-right tabular-nums text-label-lg text-on-surface" aria-hidden="true">
-                                {pct != null ? `${pct}%` : '—'}
-                                <span className="block text-label-md text-on-surface-variant font-normal">
-                                  {counts ? `${rowAligned}/${rowComparable}` : 'no report'}
-                                </span>
+                            <span className="w-32 flex-shrink-0 truncate text-label-lg text-on-surface">
+                              {target.short}
+                              <span className="block truncate text-label-md text-on-surface-variant font-normal">{target.priceShort}</span>
+                            </span>
+                            <span className="flex-1 flex h-2.5 rounded-full overflow-hidden bg-surface-container gap-[2px]" aria-hidden="true">
+                              {total > 0
+                                ? parts.filter((p) => p.n > 0).map((p) => (
+                                    <span key={p.key} className={`${p.cls} h-full`} style={{ width: `${(p.n / total) * 100}%` }} />
+                                  ))
+                                : <span className="h-full w-full bg-surface-container" />}
+                            </span>
+                            <span className="sr-only">{`${pct != null ? `${pct}% aligned. ` : ''}${breakdown}`}</span>
+                            <span className="w-16 flex-shrink-0 text-right tabular-nums text-label-lg text-on-surface" aria-hidden="true">
+                              {pct != null ? `${pct}%` : '—'}
+                              <span className="block text-label-md text-on-surface-variant font-normal">
+                                {counts ? `${rowComparable}/${products}` : 'no report'}
                               </span>
                             </span>
-                            {held && (
-                              <span className="block text-right text-label-md text-on-surface-variant tabular-nums" aria-hidden="true">
-                                {held}
-                                {waiting > 0 && <span className="text-on-surface font-medium">{` · ${waiting} to read again`}</span>}
-                              </span>
-                            )}
                           </Link>
                         </li>
                       );
