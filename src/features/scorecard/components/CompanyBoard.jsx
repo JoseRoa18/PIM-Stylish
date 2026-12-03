@@ -12,8 +12,9 @@ import WeekStrip, { NoMatch } from './WeekStrip';
 
 // The Company tab of the EOS ScoreCard (user, 2026-11-11): the whole company
 // in one grid, for its viewers only. Every number in it is added up from the
-// marketplace tabs (lib/company.js) or is the inventory snapshot the database
-// takes: nothing is typed here but the rows' targets.
+// marketplace tabs (lib/company.js), or is one the tab keeps itself — the
+// inventory snapshot the database takes, each country's total of credit memos
+// from scorecard-fill —: nothing is typed here but the rows' targets.
 //
 // `stripSlot` is the place in the page's pinned controls where the tab draws
 // its week strip; `filter` / `onFilter` are the page's on / off / without a
@@ -90,7 +91,7 @@ export default function CompanyBoard({ weeks, thisWeek, isAdmin = false, stripSl
         <NoMatch filter={filter} week={week} where="of the company view" onShowAll={() => onFilter(null)} />
       )}
       <p className="mt-3 text-body-sm text-on-surface-variant">
-        Only the people this tab was opened to see it. Every number comes from the marketplace tabs, so it changes when they do: MAP % and on-time shipping are the average of every marketplace's own percentage; sales list each marketplace and add them up per country — Canada in CAD, the USA in USD, never together. Click a row's Target to set or change it: a closed week turns green when it meets the target and red when it misses it. The counters over the table — on target, off target, without a target — show only those rows when pressed, by the numbers of the week they name. A marketplace's sales row carries the target of its own tab, changed here or there. A country's total takes its marketplaces' targets added up (hover it to see whether one of them has none yet), and "Total vs target" is the total against it, green at 100% or more. Inventory is what Odoo has available now, kept every hour in the column of the week in progress. Each column holds the numbers of the week before it ({weekTag(thisWeek)} = {weekRange(addWeeks(thisWeek, -1))}).
+        Only the people this tab was opened to see it. Every number comes from the marketplace tabs, so it changes when they do: MAP % and on-time shipping are the average of every marketplace's own percentage; sales list each marketplace and add them up per country — Canada in CAD, the USA in USD, never together. Credit memos list what each marketplace was credited that week, what went to customers that are no marketplace, and the country's total: every credit note Odoo posted that week, before tax. Click a row's Target to set or change it: a closed week turns green when it meets the target and red when it misses it. The counters over the table — on target, off target, without a target — show only those rows when pressed, by the numbers of the week they name. A marketplace's sales row carries the target of its own tab, changed here or there. A country's total takes its marketplaces' targets added up (hover it to see whether one of them has none yet), and "Total vs target" is the total against it, green at 100% or more. Inventory is what Odoo has available now, kept every hour in the column of the week in progress. Each column holds the numbers of the week before it ({weekTag(thisWeek)} = {weekRange(addWeeks(thisWeek, -1))}).
       </p>
       {targeting && (
         <TargetDialog

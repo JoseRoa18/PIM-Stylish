@@ -8,6 +8,12 @@ import { BOARDS, MARKET_LABEL } from './boards';
 //   Sales      each marketplace's weekly sales, the country's total, its
 //              target and the total against it. Canada in CAD, the USA in
 //              USD — never added together;
+//   Credit     the week's credit memos (user, 2026-12-03: "me dicen que
+//   memos      faltan los credit memos"): what each marketplace was credited
+//              — its own tab's Returns Value $ —, the customers that are no
+//              marketplace, and the country's total, which is every credit
+//              note Odoo posted that week (scorecard-fill keeps it in the
+//              tab's own table, key credit_memos:<market>);
 //   Shipping   the average of every marketplace's on-time shipping % — rows
 //              their people type since ShipStation left the ScoreCard (user,
 //              2026-11-17), so a tab's row is known by its name (ON_TIME_ROW);
@@ -29,7 +35,9 @@ import { BOARDS, MARKET_LABEL } from './boards';
 export const COMPANY_KEY = 'company';
 export const COMPANY_BOARD = { key: COMPANY_KEY, label: 'Company' };
 /** The marketplace rows the tab reads by their key (scorecard_metrics.auto_key)… */
-export const COMPANY_AUTO_KEYS = ['map_pct', 'sales'];
+export const COMPANY_AUTO_KEYS = ['map_pct', 'sales', 'returns_value'];
+/** The country's total of credit memos in the tab's own table (scorecard_company_values.key). */
+export const creditTotalKey = (market) => `credit_memos:${market}`;
 /**
  * …and the one it reads by its name: each marketplace tab's "On-Time Shipping %".
  * It was the PIM's (auto_key on_time_ship, from ShipStation's labels) until
@@ -118,6 +126,34 @@ export function buildCompanyView({ metrics, values, own, targets = [], weeks }) 
     ];
   };
 
+  // ---- credit memos: each marketplace's, the customers that are no marketplace, the country's total ----
+  const creditGroup = (mk) => {
+    const list = rowsOf('returns_value', mk).sort((a, b) => (boardOrder.get(a.board) ?? 99) - (boardOrder.get(b.board) ?? 99));
+    // a marketplace's row is its own tab's row: the same numbers, the same target
+    const rows = list.map((m) => ({ id: `credit:${mk}:${m.board}`, name: boardLabel(m.board), unit: 'money', goal: m.goal ?? null, goal_op: m.goal == null ? null : m.goal_op ?? null, auto_key: COMPANY_KEY, metric: m, hint: `${boardLabel(m.board)} ${MARKET_LABEL[mk]} — the week's credit memos made out to it, from its own tab (${m.name}; its target too)` }));
+    const totals = new Map(own.filter((r) => r.key === creditTotalKey(mk) && r.value != null).map((r) => [r.week_start, r]));
+    for (const w of weeks) {
+      const cells = [];
+      for (const m of list) {
+        const cell = values.get(`${m.id}|${w}`);
+        if (cell?.value == null) continue;
+        cells.push(cell);
+        out.set(`credit:${mk}:${m.board}|${w}`, cell);
+      }
+      // The total is Odoo's own, never the rows above added up: a credit memo can be for a customer that is no marketplace.
+      const total = totals.get(w);
+      if (!total) continue;
+      out.set(`credit_total:${mk}|${w}`, { value: Number(total.value), note: null, origin: 'auto', updated_at: total.updated_at });
+      const listed = cells.reduce((a, r) => a + Number(r.value), 0);
+      put(`credit_other:${mk}`, w, Math.max(0, Math.round((Number(total.value) - listed) * 100) / 100), [total, ...cells]);
+    }
+    return [
+      ...rows,
+      { id: `credit_other:${mk}`, name: 'Other customers', unit: 'money', goal: null, goal_op: null, auto_key: COMPANY_KEY, hint: 'The credit memos made out to customers that are no marketplace (dealers): the total below less the marketplaces above' },
+      withTarget({ id: `credit_total:${mk}`, name: `Total ${MARKET_LABEL[mk]}`, unit: 'money', auto_key: COMPANY_KEY, strong: true, hint: `Every credit memo of the week in ${MARKET_LABEL[mk]}: the customer credit notes Odoo posted, before tax (${CURRENCY[mk]})` }),
+    ];
+  };
+
   // ---- inventory: the database's hourly snapshot per country ----
   const stockRows = MARKETS.flatMap((mk) => [
     withTarget({ id: `inv_units:${mk}`, name: `${MARKET_LABEL[mk]} — units available`, unit: 'number', auto_key: COMPANY_KEY, hint: `Units available for use in ${MARKET_LABEL[mk]}'s warehouse (Odoo), every product added up` }),
@@ -131,6 +167,7 @@ export function buildCompanyView({ metrics, values, own, targets = [], weeks }) 
   const groups = [
     { key: 'map', label: 'MAP alignment — average of every marketplace', rows: averaged('map_pct', 'map', 'MAP %', 'The average of the MAP % of every marketplace tab') },
     ...MARKETS.map((mk) => ({ key: `sales_${mk}`, label: `Sales — ${MARKET_LABEL[mk]} (${CURRENCY[mk]})`, rows: salesGroup(mk) })),
+    ...MARKETS.map((mk) => ({ key: `credit_${mk}`, label: `Credit memos — ${MARKET_LABEL[mk]} (${CURRENCY[mk]})`, rows: creditGroup(mk) })),
     { key: 'shipping', label: 'On-time shipping — average of every marketplace', rows: averaged(ON_TIME_ROW.role, 'on_time', 'On-time shipping', 'The average of the on-time shipping % typed on every marketplace tab') },
     { key: 'stock', label: 'Inventory available', rows: stockRows },
   ].filter((g) => g.rows.length);

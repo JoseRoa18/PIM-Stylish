@@ -610,3 +610,26 @@ export async function operationsDailyValues({ admin, odoo, rows, days, labelsAt,
   }
   return out;
 }
+
+// ---- the Company tab's credit memos ------------------------------------------------------------------------
+// user, 2026-12-03: "En el EOS de company me dicen que faltan los credit memos". Each country's TOTAL of a
+// week: every posted customer credit note of its company, whoever the customer is, before tax, in the
+// company's currency — the same notes and the same reading as "Credit memos ($)" above. The Company tab lists
+// what each marketplace was credited (its own tab's Returns Value $) and, under them, this total; what is left
+// between the two is the customers that are no marketplace (dealers). It is kept in the tab's own table,
+// scorecard_company_values (key "credit_memos:<market>"), since the people who see that tab are not the ones
+// who see this one. Worked out with this board's runs, whose jobs already cover every column.
+export async function companyCreditMemos({ odoo, loop, tools: t }: { odoo: Odoo; loop: string[]; tools: Pick<OpsTools, "addDays" | "round2"> }): Promise<{ key: string; week: string; value: number }[]> {
+  if (!loop.length) return [];
+  const oldest = [...loop].sort()[0];
+  const notes = await odoo("account.move", "search_read", [[["move_type", "=", "out_refund"], ["state", "=", "posted"], ["invoice_date", ">=", t.addDays(oldest, -7)], ["company_id", "in", Object.values(COMPANY)]]], { fields: ["invoice_date", "company_id", "amount_untaxed_signed"] }) as { invoice_date: string | false; company_id: [number, string]; amount_untaxed_signed: number }[];
+  const out: { key: string; week: string; value: number }[] = [];
+  for (const column of loop) {
+    for (const market of MARKETS) {
+      // a column's data week: the 7 days before its Sunday
+      const week = notes.filter((n) => n.company_id?.[0] === COMPANY[market] && n.invoice_date && n.invoice_date >= t.addDays(column, -7) && n.invoice_date < column);
+      out.push({ key: `credit_memos:${market}`, week: column, value: t.round2(week.reduce((s, n) => s + Math.abs(Number(n.amount_untaxed_signed) || 0), 0)) });
+    }
+  }
+  return out;
+}

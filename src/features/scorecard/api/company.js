@@ -6,8 +6,9 @@ import { targetText } from '../lib/format';
 import { listValues } from './scorecard';
 
 // EOS ScoreCard · Company tab (20261111_scorecard_company.sql). It reads the
-// marketplace tabs' own rows and keeps only the inventory snapshot, in
-// scorecard_company_values, and the targets of the rows it works out itself,
+// marketplace tabs' own rows and keeps only what no tab holds — the inventory
+// snapshot and each country's total of credit memos (written by the database
+// and by scorecard-fill) — in scorecard_company_values, and the targets of the rows it works out itself,
 // in scorecard_company_targets (20261112_scorecard_company_targets.sql) —
 // which the database lets only the tab's viewers read or write.
 

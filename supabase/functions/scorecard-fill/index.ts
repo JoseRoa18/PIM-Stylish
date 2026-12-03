@@ -60,7 +60,7 @@ import { priceOff } from "../_shared/priceTolerance.js";
 import { promoWindow, windowContains, prevPeriod, periodOfDay, PROMO_DATE_COLUMNS } from "../_shared/promoCalendar.ts";
 import { alignTargets, createPriceAlignment } from "../_shared/priceAlignmentReport.js";
 import { createScorecardLive, LIVE_KEYS } from "../_shared/scorecardLive.js";
-import { OPS_BOARD, OPS_KEYS, OPS_DAILY_BOARD, OPS_DAILY_KEYS, operationsValues, operationsDailyValues } from "../_shared/scorecardOperations.ts";
+import { OPS_BOARD, OPS_KEYS, OPS_DAILY_BOARD, OPS_DAILY_KEYS, operationsValues, operationsDailyValues, companyCreditMemos } from "../_shared/scorecardOperations.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -758,6 +758,8 @@ Deno.serve(async (req) => {
     let daily: { metricId: string; board: string; market: string; name: string; key: string; day: string; value: number }[] = [];
     let days: string[] = [];
     let dayRowIds: string[] = [];
+    // The Company tab's own numbers this run works out: each country's credit memos of every column.
+    let company: { key: string; week: string; value: number }[] = [];
     const diagnostics: Record<string, Record<string, any>> = {};
 
     for (const board of boards) {
@@ -1251,6 +1253,8 @@ Deno.serve(async (req) => {
       if (rows.length && !dailyOnly) {
         out.push(...await operationsValues({ admin, odoo, rows, loop, thisColumn, runColumn, now: labelsAt, diag, tools }));
       }
+      // The Company tab's credit memos (user, 2026-12-03): each country's total, with this board's runs.
+      if (!dailyOnly) company = await companyCreditMemos({ odoo, loop, tools });
       if (wantsDaily) {
         const { data: dayRows, error: dErr } = await admin.from("scorecard_metrics").select("id, market, name, auto_key").eq("board", OPS_DAILY_BOARD).in("auto_key", OPS_DAILY_KEYS).eq("archived", false);
         if (dErr) throw dErr;
@@ -1333,9 +1337,15 @@ Deno.serve(async (req) => {
         }
         written += rowsToWrite.length;
       }
+      // The Company tab's own table: the PIM's numbers, replaced at every run.
+      if (company.length) {
+        const { error } = await admin.from("scorecard_company_values").upsert(company.map((c) => ({ key: c.key, week_start: c.week, value: c.value, origin: "auto", updated_by: null, updated_at: new Date().toISOString() })), { onConflict: "key,week_start" });
+        if (error) throw error;
+        written += company.length;
+      }
       await admin.from("app_settings").upsert({ key: SETTINGS_KEY, value: { at: new Date().toISOString(), ok: true, boards: wantsOps ? [...boards, OPS_BOARD] : boards, column: thisColumn, running: running ? body.running : false, backfill, refresh, values: written } }, { onConflict: "key" });
     }
-    return json({ ok: true, mode, column: thisColumn, dataWeek: [addDays(thisColumn, -7), addDays(thisColumn, -1)], ...(running ? { runningColumn: runColumn, runningSince: thisColumn } : {}), backfill, refresh, written, replacedTyped: replacedCount, values: out, ...(days.length ? { days: [days[0], days.at(-1)], daily } : {}), ...(mode === "preview" ? { diagnostics } : {}) });
+    return json({ ok: true, mode, column: thisColumn, dataWeek: [addDays(thisColumn, -7), addDays(thisColumn, -1)], ...(running ? { runningColumn: runColumn, runningSince: thisColumn } : {}), backfill, refresh, written, replacedTyped: replacedCount, values: out, ...(days.length ? { days: [days[0], days.at(-1)], daily } : {}), ...(company.length ? { company } : {}), ...(mode === "preview" ? { diagnostics } : {}) });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     await admin.from("app_settings").upsert({ key: SETTINGS_KEY, value: { at: new Date().toISOString(), ok: false, error: message } }, { onConflict: "key" });
