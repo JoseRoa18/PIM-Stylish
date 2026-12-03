@@ -25,8 +25,9 @@ export default function MetricDialog({ board, metric = null, defaultMarket = nul
   const sections = sectionsFor(board);
   const ownSections = sections !== SECTIONS;
   // A row that repeats another tab's (`linked`: it needs its source row, set in the database) is never offered here.
+  // A day-by-day tab offers the numbers the PIM has by day (`daily`), a weekly one the others.
   const autoKeys = Object.entries(AUTO_KEYS).filter(([, a]) => !a.linked && (board.department
-    ? a.ops
+    ? a.ops && Boolean(a.daily) === Boolean(board.daily)
     // the server's numbers (Odoo orders, stock…) exist only for boards it fills; a Wix store's own (its orders, reviews) only on Sinks Direct
     : !a.ops && (!a.server || board.serverFill) && (!a.store || board.key === 'sinksdirect' || a.alsoOn?.includes(board.key))));
   const [draft, setDraft] = useState(() => ({
@@ -83,7 +84,7 @@ export default function MetricDialog({ board, metric = null, defaultMarket = nul
   async function remove() {
     const ok = await confirm({
       title: `Remove "${metric.name}"?`,
-      message: 'It leaves the board. Its weekly numbers are kept in the database.',
+      message: `It leaves the board. Its ${board.daily ? '' : 'weekly '}numbers are kept in the database.`,
       confirmLabel: 'Remove',
       destructive: true,
     });
@@ -105,7 +106,9 @@ export default function MetricDialog({ board, metric = null, defaultMarket = nul
       onSubmit={submit}
       onClose={onClose}
       title={metric ? 'Edit measurable' : `New measurable · ${board.label}`}
-      subtitle={autoKeys.length ? 'Its owner types the weekly number. A measurable the PIM fills gets its number by itself every week, and nobody can edit it.' : 'Its owner types the weekly number; without an owner, an admin does.'}
+      subtitle={board.daily
+        ? 'Its owner types the number of each day; without an owner, an admin does. A measurable the PIM fills gets its numbers by itself, and nobody can edit it.'
+        : autoKeys.length ? 'Its owner types the weekly number. A measurable the PIM fills gets its number by itself every week, and nobody can edit it.' : 'Its owner types the weekly number; without an owner, an admin does.'}
       maxWidth="max-w-xl"
       footer={(
         <>
@@ -182,7 +185,7 @@ export default function MetricDialog({ board, metric = null, defaultMarket = nul
         </div>
         {draft.unit !== 'text' && (
           <fieldset>
-            <legend className="block text-label-md text-on-surface mb-1">Weekly target</legend>
+            <legend className="block text-label-md text-on-surface mb-1">{board.daily ? 'Daily target' : 'Weekly target'}</legend>
             <div className="flex items-center gap-2">
               <label htmlFor={ids.op} className="sr-only">Target comparison</label>
               <select id={ids.op} value={draft.goal_op} onChange={(e) => set({ goal_op: e.target.value })} className={`${field} w-40`}>

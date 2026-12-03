@@ -6,8 +6,8 @@
 // channel (its sheet said Canada, but its sales are in USD); BB&B and
 // Overstock share one sheet and one exclusion switch. `serverFill` boards
 // also get the server-side numbers (Odoo orders, stock, Activity Log; never
-// ShipStation — user, 2026-11-17) — every tab since 2026-11-05 (BOARDS in scorecard-fill says
-// how to find each one's orders in Odoo).
+// ShipStation on a marketplace tab — user, 2026-11-17) — every tab since 2026-11-05 (BOARDS in
+// scorecard-fill says how to find each one's orders in Odoo).
 export const BOARDS = [
   {
     key: 'amazon',
@@ -79,6 +79,15 @@ export const BOARDS = [
 // Who sees one is app_settings 'scorecard_restricted_boards' (see
 // 20261116_scorecard_operations.sql): while its key is there, only the emails
 // listed; without it, everyone.
+//
+// A `daily` tab goes by day instead of by week (user, 2026-12-03: "crear otra
+// tab pero que diga Canadá y USA pero detailed, que va por día"): its columns
+// are days, its numbers live in scorecard_daily_values, and the rows the PIM
+// fills there are their own kind (`daily` keys in autoMetrics.js), worked out
+// by scorecard-fill with the board named in `fillBoard`. `viewersOf`: the tab
+// is for the people of that board — the database says the same
+// (scorecard_hidden_boards, 20261203_scorecard_daily.sql), so opening
+// Operations to a person opens both.
 export const DEPARTMENT_BOARDS = [
   {
     key: 'operations',
@@ -103,7 +112,20 @@ export const DEPARTMENT_BOARDS = [
       { key: 'shipping', label: 'Same-day shipping' },
     ],
   },
+  {
+    key: 'operations_daily',
+    label: 'Operations · Detailed',
+    department: true,
+    daily: true,
+    viewersOf: 'operations',
+    fillBoard: 'operations',
+    serverFill: true,
+    markets: { ca: {}, us: {} },
+    sections: [{ key: 'day', label: 'Day by day' }],
+  },
 ];
+/** The key under which a tab's viewers are listed (its own, or the tab it follows). */
+export const viewersKey = (board) => board.viewersOf ?? board.key;
 
 export const BOARD_BY_KEY = Object.fromEntries([...DEPARTMENT_BOARDS, ...BOARDS].map((b) => [b.key, b]));
 export const MARKET_LABEL = { ca: 'Canada', us: 'USA' };

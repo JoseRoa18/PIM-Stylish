@@ -13,7 +13,8 @@ const field = 'px-3 py-2 rounded-lg border border-outline-variant bg-surface tex
 // `metric`  the row ({ name, unit, goal, goal_op })
 // `context` where it is, for the subtitle ("Amazon · Canada")
 // `onSave`  async ({ goal, goal_op } | null); what it throws is shown here
-export default function TargetDialog({ metric, context, born = null, onSave, onClose }) {
+// `daily`   the row is of a day-by-day tab: its target is for each day's number
+export default function TargetDialog({ metric, context, born = null, daily = false, onSave, onClose }) {
   const ids = { form: useId(), op: useId(), value: useId(), hint: useId() };
   const [op, setOp] = useState(metric.goal_op ?? '>=');
   const [value, setValue] = useState(targetInput(metric.unit, metric.goal));
@@ -57,7 +58,7 @@ export default function TargetDialog({ metric, context, born = null, onSave, onC
       {/* the form is inside the dialog and Save names it: a form that IS the dialog takes a role a form may not have (axe) */}
       <form id={ids.form} onSubmit={submit}>
       <fieldset>
-        <legend className="block text-label-md text-on-surface mb-1">Each week's number should be</legend>
+        <legend className="block text-label-md text-on-surface mb-1">{daily ? "Each day's number should be" : "Each week's number should be"}</legend>
         <div className="flex items-center gap-2 flex-wrap">
           <label htmlFor={ids.op} className="sr-only">Comparison</label>
           <select id={ids.op} value={op} onChange={(e) => setOp(e.target.value)} className={`${field} w-36`}>
@@ -79,10 +80,10 @@ export default function TargetDialog({ metric, context, born = null, onSave, onC
           <span className="text-body-md text-on-surface-variant">{{ percent: '%', hours: 'hours', days: 'days' }[metric.unit] ?? ''}</span>
         </div>
         <p id={ids.hint} className="text-body-sm text-on-surface-variant mt-2">
-          A closed week is green when it meets the target and red when it misses it.{' '}
+          {daily ? 'A day that is over is green when it meets the target and red when it misses it.' : 'A closed week is green when it meets the target and red when it misses it.'}{' '}
           {born
             ? `Leave the number empty to go back to ${targetLabel({ ...metric, ...born })}.`
-            : 'Leave the number empty to track it without a target: its weeks take no color.'}
+            : `Leave the number empty to track it without a target: its ${daily ? 'days' : 'weeks'} take no color.`}
         </p>
       </fieldset>
       </form>

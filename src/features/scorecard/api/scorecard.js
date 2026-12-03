@@ -3,10 +3,19 @@ import { logActivity } from '@/features/activity/api/activityLog';
 import { BOARD_BY_KEY, MARKET_LABEL } from '../lib/boards';
 import { formatValue, targetText } from '../lib/format';
 import { weekTag } from '../lib/weeks';
+import { dayTag } from '../lib/days';
 
 // EOS ScoreCard data (tables scorecard_metrics / scorecard_values,
 // 20261103_eos_scorecard.sql). RLS decides who writes: admins everything,
 // a measurable's owner its values, any editor the PIM-filled ('auto') ones.
+
+// Where a tab's numbers live: one per week (its Sunday), or — on a day-by-day
+// tab ("Operations · Detailed", 2026-12-03) — one per day. Both tables carry the
+// same columns and the same rules (20261203_scorecard_daily.sql); a value read
+// from either is handed to the page with its column's key as `week_start`.
+const WEEKLY = { table: 'scorecard_values', column: 'week_start', tag: weekTag };
+const DAILY = { table: 'scorecard_daily_values', column: 'day', tag: dayTag };
+const store = (daily) => (daily ? DAILY : WEEKLY);
 
 const METRIC_COLUMNS = 'id, board, market, section, name, source, owner_id, owner_name, unit, goal, goal_op, auto_key, position, archived, owner:profiles(full_name, email)';
 
@@ -40,43 +49,49 @@ function withOwnerLabel(m) {
 }
 
 /**
- * Values of `metricIds` from `fromWeek` to `toWeek` (Sundays), keyed
- * `${metric_id}|${week_start}`. Batched by measurable so no read reaches the
- * API's 1,000-row cap (Amazon alone has ~80 measurables × 13 weeks).
+ * Values of `metricIds` from `fromWeek` to `toWeek` (Sundays; days on a `daily`
+ * tab), keyed `${metric_id}|${column}`. Batched by measurable so no read
+ * reaches the API's 1,000-row cap (Amazon alone has ~80 measurables × 13 weeks).
  */
-export async function listValues(metricIds, fromWeek, toWeek) {
+export async function listValues(metricIds, fromWeek, toWeek, { daily = false } = {}) {
+  const { table, column } = store(daily);
   const out = new Map();
   for (let i = 0; i < metricIds.length; i += 40) {
     const { data, error } = await supabase
-      .from('scorecard_values')
-      .select('metric_id, week_start, value, note, origin, updated_at')
+      .from(table)
+      .select(`metric_id, ${column}, value, note, origin, updated_at`)
       .in('metric_id', metricIds.slice(i, i + 40))
-      .gte('week_start', fromWeek)
-      .lte('week_start', toWeek);
+      .gte(column, fromWeek)
+      .lte(column, toWeek);
     if (error) throw error;
-    for (const v of data ?? []) out.set(`${v.metric_id}|${v.week_start}`, v);
+    for (const v of data ?? []) out.set(`${v.metric_id}|${v[column]}`, v);
   }
   return out;
 }
 
 const metricWhere = (m) => `${BOARD_BY_KEY[m.board]?.label ?? m.board} · ${m.name}${m.market ? ` (${MARKET_LABEL[m.market]})` : ''}`;
 
-/** Store one week's value (typed by a person). `parsed` = parseInput() result, null clears the week. */
-export async function saveValue(metric, week, parsed) {
+/**
+ * Store one week's value (typed by a person) — one day's on a `daily` tab.
+ * `parsed` = parseInput() result, null clears it.
+ */
+export async function saveValue(metric, week, parsed, { daily = false } = {}) {
+  const { table, column, tag } = store(daily);
+  const when = daily ? { day: week } : { week };
   if (!parsed) {
-    const { error } = await supabase.from('scorecard_values').delete().eq('metric_id', metric.id).eq('week_start', week);
+    const { error } = await supabase.from(table).delete().eq('metric_id', metric.id).eq(column, week);
     if (error) throw error;
-    logActivity({ action: 'delete', entityType: 'scorecard', entityId: metric.id, summary: `EOS ScoreCard · ${metricWhere(metric)} ${weekTag(week)}: cleared`, metadata: { week } });
+    logActivity({ action: 'delete', entityType: 'scorecard', entityId: metric.id, summary: `EOS ScoreCard · ${metricWhere(metric)} ${tag(week)}: cleared`, metadata: when });
     return null;
   }
-  const row = { metric_id: metric.id, week_start: week, value: parsed.value, note: parsed.note, origin: 'manual' };
+  const row = { metric_id: metric.id, [column]: week, value: parsed.value, note: parsed.note, origin: 'manual' };
   const { data, error } = await supabase
-    .from('scorecard_values')
-    .upsert(row, { onConflict: 'metric_id,week_start' })
-    .select('metric_id, week_start, value, note, origin, updated_at')
+    .from(table)
+    .upsert(row, { onConflict: `metric_id,${column}` })
+    .select(`metric_id, ${column}, value, note, origin, updated_at`)
     .single();
   if (error) throw error;
-  logActivity({ action: 'update', entityType: 'scorecard', entityId: metric.id, summary: `EOS ScoreCard · ${metricWhere(metric)} ${weekTag(week)}: ${formatValue(metric.unit, data)}`, metadata: { week, value: data.value, note: data.note } });
+  logActivity({ action: 'update', entityType: 'scorecard', entityId: metric.id, summary: `EOS ScoreCard · ${metricWhere(metric)} ${tag(week)}: ${formatValue(metric.unit, data)}`, metadata: { ...when, value: data.value, note: data.note } });
   return data;
 }
 
@@ -84,9 +99,11 @@ export async function saveValue(metric, week, parsed) {
  * The server-side numbers of a board (Odoo orders, stock, Activity Log) worked
  * out again now by the scorecard-fill edge function, the week in progress
  * included; the crons do the same (daily, and that week's column every hour).
+ * A day-by-day tab asks for its last 14 days only (`daily`), under the board
+ * the function knows it by.
  */
-export async function refreshServerNumbers(board) {
-  const { data, error } = await supabase.functions.invoke('scorecard-fill', { body: { mode: 'fill', boards: [board], running: true } });
+export async function refreshServerNumbers(board, { daily = false } = {}) {
+  const { data, error } = await supabase.functions.invoke('scorecard-fill', { body: daily ? { mode: 'fill', boards: [board], daily: 'only', days: 14 } : { mode: 'fill', boards: [board], running: true } });
   if (error) {
     let message = error.message;
     try { message = (await error.context?.json())?.error ?? message; } catch { /* keep the generic message */ }

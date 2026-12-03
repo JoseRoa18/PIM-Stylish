@@ -4,8 +4,9 @@ import { AlertCircle, Check, ChevronLeft, ChevronRight, Plus, RefreshCw } from '
 import { useAuth } from '@/features/auth/AuthContext';
 import { cn } from '@/lib/cn';
 import { etToday } from '@/features/pricing/lib/promoCalendar';
-import { BOARDS, BOARD_BY_KEY, DEPARTMENT_BOARDS, MARKET_LABEL } from '@/features/scorecard/lib/boards';
-import { FIRST_WEEK, addWeeks, spanLabel, weekRange, weekStartOf, weekTag, weeksEnding } from '@/features/scorecard/lib/weeks';
+import { BOARDS, BOARD_BY_KEY, DEPARTMENT_BOARDS, MARKET_LABEL, viewersKey } from '@/features/scorecard/lib/boards';
+import { FIRST_WEEK, addDays, addWeeks, spanLabel, weekRange, weekStartOf, weekTag, weeksEnding } from '@/features/scorecard/lib/weeks';
+import { FIRST_DAY, daySpan, dayTag, daysEnding, weekEndOf } from '@/features/scorecard/lib/days';
 import { isStatusFilter, judgedWeek, rowsWithStatus, summarizeWeek } from '@/features/scorecard/lib/status';
 import { computeAutoValues, isServerKey } from '@/features/scorecard/lib/autoMetrics';
 import { getRestrictedBoards, listMetrics, listPeople, listValues, refreshServerNumbers, saveAutoValues, saveValue, setMetricTarget } from '@/features/scorecard/api/scorecard';
@@ -18,6 +19,8 @@ import { COMPANY_BOARD, COMPANY_KEY } from '@/features/scorecard/lib/company';
 import { getCompanyViewers } from '@/features/scorecard/api/company';
 
 const WEEKS_SHOWN = 13;
+// A day-by-day tab shows two weeks, Sunday to Saturday, and moves a week at a time.
+const DAYS_SHOWN = 14;
 // Opening a tab works its live rows out again unless they were in the last
 // 15 minutes (user, 2026-11-10); the crons fill them in between.
 const AUTO_FRESH_MS = 15 * 60 * 1000;
@@ -39,7 +42,8 @@ export default function Scorecard() {
     getRestrictedBoards().then(setRestricted).catch(() => setRestricted(false));
   }, []);
   const email = user?.email?.toLowerCase() ?? '';
-  const departmentTabs = restricted ? DEPARTMENT_BOARDS.filter((b) => !(b.key in restricted) || restricted[b.key].includes(email)) : [];
+  // A tab that follows another's viewers (the day-by-day tab of Operations) is listed under that one's key.
+  const departmentTabs = restricted ? DEPARTMENT_BOARDS.filter((b) => !(viewersKey(b) in restricted) || restricted[viewersKey(b)].includes(email)) : [];
   // A department's tab asked for before that is known: nothing loads until it is.
   const waiting = restricted === null && DEPARTMENT_BOARDS.some((b) => b.key === requested);
   const boardKey = [...departmentTabs, ...BOARDS].some((b) => b.key === requested) ? requested : BOARDS[0].key;
@@ -69,6 +73,19 @@ export default function Scorecard() {
     const last = weeksEnding(endWeek, WEEKS_SHOWN);
     return last[0] < FIRST_WEEK ? weeksEnding(addWeeks(FIRST_WEEK, WEEKS_SHOWN - 1), WEEKS_SHOWN) : last;
   }, [endWeek]);
+  // A day-by-day tab ("Operations · Detailed", user 2026-12-03): its columns are
+  // days — the week in progress and the one before it, never before the
+  // scorecard's first day — and today is the column in progress.
+  const daily = Boolean(board.daily) && !companyMode;
+  const today = etToday();
+  const [endDay, setEndDay] = useState(() => weekEndOf(etToday()));
+  const days = useMemo(() => {
+    const last = daysEnding(endDay, DAYS_SHOWN);
+    return last[0] < FIRST_DAY ? daysEnding(addDays(FIRST_DAY, DAYS_SHOWN - 1), DAYS_SHOWN) : last;
+  }, [endDay]);
+  // The grid's columns and the one that is "now": weeks and this week, or days and today.
+  const cols = daily ? days : weeks;
+  const nowCol = daily ? today : thisWeek;
   const [metrics, setMetrics] = useState(null);
   const [values, setValues] = useState(() => new Map());
   const [error, setError] = useState(null);
@@ -115,7 +132,7 @@ export default function Scorecard() {
     (async () => {
       try {
         const ms = await listMetrics(boardKey);
-        const vals = await listValues(ms.map((m) => m.id), weeks[0], weeks.at(-1));
+        const vals = await listValues(ms.map((m) => m.id), cols[0], cols.at(-1), { daily });
         if (cancelled) return;
         setError(null);
         setMetrics(ms);
@@ -125,7 +142,7 @@ export default function Scorecard() {
       }
     })();
     return () => { cancelled = true; };
-  }, [boardKey, weeks, companyMode, waiting]);
+  }, [boardKey, cols, daily, companyMode, waiting]);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -176,25 +193,25 @@ export default function Scorecard() {
       let vals = values;
       let n = 0;
       if (board.serverFill) {
-        const r = await refreshServerNumbers(boardKey);
+        const r = await refreshServerNumbers(board.fillBoard ?? boardKey, { daily });
         n += r?.written ?? 0;
-        vals = await listValues(metrics.map((m) => m.id), weeks[0], weeks.at(-1));
+        vals = await listValues(metrics.map((m) => m.id), cols[0], cols.at(-1), { daily });
         setValues(vals);
       }
-      n += await fillAuto(metrics, vals, { force: true, report: false });
-      setAuto({ state: 'done', count: n, text: `${n} number${n === 1 ? '' : 's'} of ${weekTag(thisWeek)} and ${weekTag(runningWeek)} filled from the PIM.` });
+      if (!daily) n += await fillAuto(metrics, vals, { force: true, report: false });
+      setAuto({ state: 'done', count: n, text: daily ? `${n} number${n === 1 ? '' : 's'} of the last ${DAYS_SHOWN} days filled from the PIM.` : `${n} number${n === 1 ? '' : 's'} of ${weekTag(thisWeek)} and ${weekTag(runningWeek)} filled from the PIM.` });
     } catch (err) {
       setAuto({ state: 'error', text: `The PIM's numbers could not be worked out: ${err.message}` });
     }
   }
 
   useEffect(() => {
-    if (companyMode || !canEdit || !metrics || !weeks.includes(thisWeek)) return;
+    if (companyMode || daily || !canEdit || !metrics || !weeks.includes(thisWeek)) return;
     const key = `${boardKey}|${thisWeek}`;
     if (autoDone.current.has(key)) return;
     autoDone.current.add(key);
     fillAuto(metrics, values);
-  }, [companyMode, canEdit, metrics, values, weeks, thisWeek, boardKey, fillAuto]);
+  }, [companyMode, daily, canEdit, metrics, values, weeks, thisWeek, boardKey, fillAuto]);
 
   // The PIM's numbers can't be edited (user, 2026-11-04) — not even by an
   // admin; RLS refuses them too. Since 2026-11-23 ("si PIM lo llena debe quedar
@@ -215,7 +232,7 @@ export default function Scorecard() {
   async function save(metric, week, parsed) {
     setNotice(null);
     try {
-      const row = await saveValue(metric, week, parsed);
+      const row = await saveValue(metric, week, parsed, { daily });
       setValues((prev) => {
         const next = new Map(prev);
         if (row) next.set(`${metric.id}|${week}`, row);
@@ -224,7 +241,7 @@ export default function Scorecard() {
       });
       if (statusFilter === 'empty') setJustFilled((prev) => ({ scope: fillScope, ids: new Set([...(prev.scope === fillScope ? prev.ids : []), metric.id]) }));
     } catch (err) {
-      setNotice({ tone: 'error', text: `${metric.name}, ${weekTag(week)}: ${err.message}` });
+      setNotice({ tone: 'error', text: `${metric.name}, ${daily ? dayTag(week) : weekTag(week)}: ${err.message}` });
     }
   }
 
@@ -262,15 +279,20 @@ export default function Scorecard() {
 
   // The latest shown week at a glance — how many numbers are in, on and off
   // target — and the rows its filter keeps.
-  const summary = shown ? summarizeWeek(shown, values, judgedWeek(weeks, thisWeek), user?.id) : null;
-  const visible = shown ? rowsWithStatus(shown, values, summary.week, statusFilter, justFilled.scope === fillScope ? justFilled.ids : null) : null;
+  // (A day-by-day tab has no strip: its rows are read across the days, not judged at one of them.)
+  const summary = shown && !daily ? summarizeWeek(shown, values, judgedWeek(weeks, thisWeek), user?.id) : null;
+  const visible = !shown ? null : daily ? shown : rowsWithStatus(shown, values, summary.week, statusFilter, justFilled.scope === fillScope ? justFilled.ids : null);
 
   return (
     <div style={{ '--sc-toolbar-h': `${toolbarH}px` }}>
       <header className="mb-3 flex items-end justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-display-lg text-on-surface">EOS ScoreCard</h1>
-          <p className="text-body-md text-on-surface-variant mt-1">{board.department && !companyMode ? `The weekly measurables of ${board.label}` : "Each marketplace's weekly measurables"}: owner, target and {WEEKS_SHOWN} weeks, Sunday to Saturday, from {weekTag(FIRST_WEEK)}.</p>
+          <p className="text-body-md text-on-surface-variant mt-1">
+            {daily
+              ? `What each warehouse did, day by day: ${DAYS_SHOWN} days at a time, Canada and USA.`
+              : `${board.department && !companyMode ? `The weekly measurables of ${board.label}` : "Each marketplace's weekly measurables"}: owner, target and ${WEEKS_SHOWN} weeks, Sunday to Saturday, from ${weekTag(FIRST_WEEK)}.`}
+          </p>
         </div>
         {isAdmin && !companyMode && (
           <button type="button" onClick={() => setEditing({ isNew: true })} className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-primary text-on-primary text-label-md font-semibold hover:opacity-90 transition-opacity">
@@ -313,6 +335,20 @@ export default function Scorecard() {
             </button>
           ))}
         </div>
+        {daily ? (
+        <div className="flex items-center gap-1.5">
+          <button type="button" onClick={() => setEndDay((d) => addDays(d, -7))} disabled={days[0] <= FIRST_DAY} aria-label="A week earlier" title="A week earlier" className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+            <ChevronLeft className="w-4 h-4" aria-hidden />
+          </button>
+          <span className="px-2 text-body-sm text-on-surface-variant tabular-nums whitespace-nowrap">{daySpan(days[0], days.at(-1))}</span>
+          <button type="button" onClick={() => setEndDay((d) => addDays(d, 7))} disabled={endDay >= weekEndOf(today)} aria-label="A week later" title="A week later" className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+            <ChevronRight className="w-4 h-4" aria-hidden />
+          </button>
+          {endDay !== weekEndOf(today) && (
+            <button type="button" onClick={() => setEndDay(weekEndOf(today))} className="ml-1 px-3 py-1.5 rounded-full border border-outline-variant text-label-md text-on-surface hover:bg-surface-container-low transition-colors">This week</button>
+          )}
+        </div>
+        ) : (
         <div className="flex items-center gap-1.5">
           <button type="button" onClick={() => setEndWeek((w) => addWeeks(w, -WEEKS_SHOWN))} disabled={weeks[0] <= FIRST_WEEK} aria-label={`${WEEKS_SHOWN} weeks earlier`} title={`${WEEKS_SHOWN} weeks earlier`} className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
             <ChevronLeft className="w-4 h-4" aria-hidden />
@@ -327,6 +363,7 @@ export default function Scorecard() {
             <button type="button" onClick={() => setEndWeek(runningWeek)} className="ml-1 px-3 py-1.5 rounded-full border border-outline-variant text-label-md text-on-surface hover:bg-surface-container-low transition-colors">This week</button>
           )}
         </div>
+        )}
       </div>
       {metrics && !companyMode && (
           <div className="flex items-center justify-between gap-3 flex-wrap text-body-sm text-on-surface-variant">
@@ -346,7 +383,7 @@ export default function Scorecard() {
                   ))}
                 </div>
               )}
-              <WeekStrip summary={summary} filter={statusFilter} onFilter={setStatusFilter} />
+              {!daily && <WeekStrip summary={summary} filter={statusFilter} onFilter={setStatusFilter} />}
             </div>
             <div className="flex items-center gap-2">
               {/* Only an error takes room here. "N numbers filled" used to add a line to these pinned
@@ -354,7 +391,7 @@ export default function Scorecard() {
                   (2026-11-17): the button says it for a moment instead, and a screen reader hears the sentence. */}
               {auto?.state === 'error' && <span role="alert" className="text-error">{auto.text}</span>}
               {auto && auto.state !== 'error' && <span role="status" className="sr-only">{auto.text}</span>}
-              {canEdit && autoRows > 0 && weeks.includes(thisWeek) && (
+              {canEdit && autoRows > 0 && cols.includes(nowCol) && (
                 <button type="button" onClick={refreshAll} disabled={auto?.state === 'running'} title={auto?.state === 'done' ? auto.text : undefined} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-outline-variant text-label-md text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-50">
                   {auto?.state === 'done'
                     ? <Check className="w-3.5 h-3.5 text-success" aria-hidden />
@@ -392,8 +429,9 @@ export default function Scorecard() {
               board={board}
               metrics={visible}
               values={values}
-              weeks={weeks}
-              thisWeek={thisWeek}
+              weeks={cols}
+              thisWeek={nowCol}
+              daily={daily}
               canWrite={canWrite}
               isAdmin={isAdmin}
               onSave={save}
@@ -406,11 +444,18 @@ export default function Scorecard() {
           ) : (
             <p className="rounded-2xl border border-outline-variant bg-surface-container-low px-6 py-5 text-body-md text-on-surface">No measurables here yet.</p>
           )}
-          {board.department ? (
-            // A department's tab: the PIM's rows come from Odoo, WeCare and the PIM's stock (never ShipStation: user, 2026-11-17).
+          {daily ? (
+            // The day-by-day tab of a department (user, 2026-12-03).
+            <p className="mt-3 text-body-sm text-on-surface-variant">
+              {restricted && viewersKey(board) in restricted ? 'For now only the people this tab was opened to see it. ' : ''}
+              Each column is one day, Sunday to Saturday, two weeks at a time; a line marks where a week starts. Rows marked PIM fill themselves — orders processed from ShipStation's labels, returns completed and assemblies from Odoo; hover a row to see how — and can't be edited by anyone; a dot marks each number the PIM filled. Their days of a week add up to that week's number on the {BOARD_BY_KEY[viewersKey(board)]?.label ?? 'weekly'} tab. Today shows the PIM's numbers so far, in italics; the labels of a day are counted once ShipStation's are copied, so the orders processed today can show the next morning. A weekend without work stays empty.
+              {isAdmin ? ' Every other row is typed day by day, by its owner or by an admin, up to today: a number, or a note — what is typed that is not a number is kept as a note, and a long one opens in full when clicked. Click the Target of a measurable to set a daily target, and the pencil edits the rest of a measurable that people type.' : ' Every other row is typed day by day by its owner.'}
+            </p>
+          ) : board.department ? (
+            // A department's tab: the PIM's rows come from Odoo, ShipStation's labels, WeCare and the PIM's stock.
             <p className="mt-3 text-body-sm text-on-surface-variant">
               {restricted && board.key in restricted ? 'For now only the people this tab was opened to see it. ' : ''}
-              Each column holds the numbers of the week before it ({weekTag(thisWeek)} = {weekRange(addWeeks(thisWeek, -1))}), the week reviewed in that week's meeting. Green with a check meets the target, red with a cross misses it; a measurable without a target is not colored. The counters over the table — left to fill, on target, off target, without a target — show only those measurables when pressed, by the numbers of the week they name; "left to fill" lists the ones a person types that are still empty. A measurable of both countries shows under Canada and under USA. Rows marked PIM fill themselves — from Odoo, WeCare and the PIM's stock; hover a row to see how — and can't be edited by anyone; a dot marks each number the PIM filled, and such a number is locked on any row. The week in progress shows their numbers so far, in italics, and takes no color until it closes; stock and days of inventory are today's, on this week's column. Percentages are typed as percent numbers (95 = 95%), and what is typed that is not a number is kept as a note.
+              Each column holds the numbers of the week before it ({weekTag(thisWeek)} = {weekRange(addWeeks(thisWeek, -1))}), the week reviewed in that week's meeting. Green with a check meets the target, red with a cross misses it; a measurable without a target is not colored. The counters over the table — left to fill, on target, off target, without a target — show only those measurables when pressed, by the numbers of the week they name; "left to fill" lists the ones a person types that are still empty. A measurable of both countries shows under Canada and under USA. Rows marked PIM fill themselves — from Odoo, ShipStation's labels, WeCare and the PIM's stock; hover a row to see how — and can't be edited by anyone; a dot marks each number the PIM filled, and such a number is locked on any row. The week in progress shows their numbers so far, in italics, and takes no color until it closes; stock and days of inventory are today's, on this week's column. Percentages are typed as percent numbers (95 = 95%), and what is typed that is not a number is kept as a note.
               {isAdmin ? ' Every other number is typed, by its owner or by an admin, once its week has ended; click the Target of a measurable to set or change it, and the pencil edits the rest of a measurable that people type (owner, theme, country).' : ' Every other number is typed by its owner.'}
             </p>
           ) : (
@@ -426,6 +471,7 @@ export default function Scorecard() {
         <TargetDialog
           metric={targeting}
           context={`${board.label}${targeting.market ? ` · ${MARKET_LABEL[targeting.market]}` : ''}`}
+          daily={daily}
           onSave={(target) => saveTarget(targeting, target)}
           onClose={() => setTargeting(null)}
         />

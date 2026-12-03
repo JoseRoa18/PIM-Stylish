@@ -7,6 +7,7 @@ import { formatValue, meetsTarget, parseInput, targetLabel, toInput } from '../l
 import { sectionOf, sectionsFor } from '../lib/sections';
 import { autoDescription } from '../lib/autoMetrics';
 import { addWeeks, weekDays, weekRange, weekSoFar, weekStartLabel, weekTag } from '../lib/weeks';
+import { dayLong, dayName, dayShort, dayTag, isSunday, isWeekend } from '../lib/days';
 
 // One market of a board as the EOS grid (user's layout choice, 2026-11-04):
 // rows grouped by theme, one line each — the owner's initials, the
@@ -33,12 +34,18 @@ import { addWeeks, weekDays, weekRange, weekSoFar, weekStartLabel, weekTag } fro
 // label, rows }]) and no owners (`plain`); a row there may be `strong` (a
 // total), carry a `hint` for its tooltip and a `targetHint` for its target's
 // (where a target nobody sets comes from).
-export default function ScorecardTable({ board, metrics, values, weeks, thisWeek, canWrite, isAdmin, onSave, onEditMetric, canEditTarget = null, onEditTarget = null, groups: ownGroups = null, plain = false }) {
+//
+// A day-by-day tab draws the same grid with days for columns (`daily`; user,
+// 2026-12-03: "crear otra tab … detailed, que va por día"): `weeks` holds the
+// days and `thisWeek` today — the column in progress, whose numbers from the
+// PIM are "so far". People type up to today; a week starts at the line before
+// its Sunday, and Saturdays and Sundays are a shade darker.
+export default function ScorecardTable({ board, metrics, values, weeks, thisWeek, canWrite, isAdmin, onSave, onEditMetric, canEditTarget = null, onEditTarget = null, groups: ownGroups = null, plain = false, daily = false }) {
   // The tab's themes: a department's own, else the marketplaces' (sections.js).
   const sections = sectionsFor(board);
   const groups = ownGroups ?? sections.map((s) => ({ ...s, rows: metrics.filter((m) => sectionOf(m, sections) === s.key) })).filter((g) => g.rows.length);
   // The column of the week in progress: the numbers so far (user, 2026-11-06).
-  const runningWeek = addWeeks(thisWeek, 1);
+  const runningWeek = daily ? thisWeek : addWeeks(thisWeek, 1);
   const scroller = useRef(null);
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -95,8 +102,9 @@ export default function ScorecardTable({ board, metrics, values, weeks, thisWeek
   // Wider from xl: at 17rem the owner, the PIM chip and the pencil left the name ~18 characters, and a meeting
   // read "Loss Due to Out of …" and two rows both called "Refunds Lost $ (Accumulat…" (2026-11-17). The room
   // comes from the weeks that are still empty (3.5rem each, not 4), so the 13 weeks fit at 1920 as before.
-  // A plain grid (the company view: no owner, no pencil) keeps 17rem — its names fit.
-  const nameCol = plain ? 'w-[17rem] min-w-[17rem] max-w-[17rem]' : 'w-[17rem] min-w-[17rem] max-w-[17rem] xl:w-[21rem] xl:min-w-[21rem] xl:max-w-[21rem]';
+  // A plain grid (the company view: no owner, no pencil) keeps 17rem — its names fit. So does a day-by-day one:
+  // its names are short, and with 3rem a day its 14 days fit a 1440 window without scrolling sideways.
+  const nameCol = plain || daily ? 'w-[17rem] min-w-[17rem] max-w-[17rem]' : 'w-[17rem] min-w-[17rem] max-w-[17rem] xl:w-[21rem] xl:min-w-[21rem] xl:max-w-[21rem]';
 
   return (
     <div>
@@ -104,7 +112,7 @@ export default function ScorecardTable({ board, metrics, values, weeks, thisWeek
         <div ref={copy} aria-hidden className="sticky top-[var(--sc-toolbar-h,0px)] z-20 overflow-hidden rounded-t-2xl border-x border-t border-outline-variant" style={{ marginBottom: -(layout.height + 1) }}>
           <table className="border-separate border-spacing-0 text-body-sm" style={{ width: layout.width, tableLayout: 'fixed' }}>
             <colgroup>{layout.widths.map((w, i) => <col key={i} style={{ width: w }} />)}</colgroup>
-            <thead><HeaderRow weeks={weeks} thisWeek={thisWeek} mode="copy" height={layout.height} nameCol={nameCol} onTip={showTip} /></thead>
+            <thead><HeaderRow weeks={weeks} thisWeek={thisWeek} running={runningWeek} daily={daily} mode="copy" height={layout.height} nameCol={nameCol} onTip={showTip} /></thead>
           </table>
         </div>
       )}
@@ -117,9 +125,9 @@ export default function ScorecardTable({ board, metrics, values, weeks, thisWeek
         className={cn('relative rounded-2xl border border-outline-variant bg-surface-container-lowest', fits ? 'overflow-clip' : 'overflow-x-auto')}
       >
       <table className="min-w-full border-separate border-spacing-0 text-body-sm">
-        <caption className="sr-only">{board.label} scorecard, weeks {weekTag(weeks[0])} to {weekTag(weeks.at(-1))}</caption>
+        <caption className="sr-only">{daily ? `${board.label}, day by day, ${dayLong(weeks[0])} to ${dayLong(weeks.at(-1))}` : `${board.label} scorecard, weeks ${weekTag(weeks[0])} to ${weekTag(weeks.at(-1))}`}</caption>
         <thead ref={head}>
-          <HeaderRow weeks={weeks} thisWeek={thisWeek} mode={fits ? 'sticky' : 'static'} nameCol={nameCol} onTip={showTip} />
+          <HeaderRow weeks={weeks} thisWeek={thisWeek} running={runningWeek} daily={daily} mode={fits ? 'sticky' : 'static'} nameCol={nameCol} onTip={showTip} />
         </thead>
         {groups.map((g) => (
           <tbody key={g.key}>
@@ -174,6 +182,7 @@ export default function ScorecardTable({ board, metrics, values, weeks, thisWeek
                     current={w === thisWeek}
                     running={w === runningWeek}
                     editable={canWrite(m) && w <= thisWeek && values.get(`${m.id}|${w}`)?.origin !== 'auto'}
+                    daily={daily}
                     onSave={onSave}
                   />
                 ))}
@@ -185,9 +194,18 @@ export default function ScorecardTable({ board, metrics, values, weeks, thisWeek
       </div>
       {tip && createPortal(
         <div aria-hidden className="fixed z-50 -translate-x-1/2 pointer-events-none rounded-lg bg-inverse-surface text-on-inverse-surface px-3 py-2 shadow-lg whitespace-nowrap text-center" style={{ left: tip.x, top: tip.y }}>
-          <div className="text-label-md font-semibold">{weekTag(tip.week)} · numbers of</div>
-          <div className="text-body-sm">{weekDays(addWeeks(tip.week, -1))}</div>
-          {tip.week > thisWeek && <div className="text-label-sm opacity-80">{tip.week === runningWeek ? 'In progress — numbers so far, updated every hour' : 'Upcoming'}</div>}
+          {daily ? (
+            <>
+              <div className="text-label-md font-semibold">{dayLong(tip.week)}</div>
+              {tip.week >= thisWeek && <div className="text-label-sm opacity-80">{tip.week === thisWeek ? 'Today — the PIM\'s numbers so far' : 'Upcoming'}</div>}
+            </>
+          ) : (
+            <>
+              <div className="text-label-md font-semibold">{weekTag(tip.week)} · numbers of</div>
+              <div className="text-body-sm">{weekDays(addWeeks(tip.week, -1))}</div>
+              {tip.week > thisWeek && <div className="text-label-sm opacity-80">{tip.week === runningWeek ? 'In progress — numbers so far, updated every hour' : 'Upcoming'}</div>}
+            </>
+          )}
         </div>,
         document.body,
       )}
@@ -200,7 +218,7 @@ export default function ScorecardTable({ board, metrics, values, weeks, thisWeek
  * fits); 'static' = the real header under its pinned copy; 'copy' = that copy.
  * The measurable's column stays pinned at the left in every mode.
  */
-function HeaderRow({ weeks, thisWeek, mode, height, nameCol, onTip }) {
+function HeaderRow({ weeks, thisWeek, running, daily = false, mode, height, nameCol, onTip }) {
   const top = mode === 'sticky' ? 'sticky top-[var(--sc-toolbar-h,0px)]' : '';
   return (
     <tr style={height ? { height } : undefined}>
@@ -208,12 +226,24 @@ function HeaderRow({ weeks, thisWeek, mode, height, nameCol, onTip }) {
       <th scope="col" className={cn(top, mode === 'sticky' && 'z-20', 'bg-surface-container-low text-right px-3 py-2.5 text-label-md text-on-surface-variant border-b border-outline-variant whitespace-nowrap')}>Target</th>
       {/* A column holds the numbers of the week before it (W44 = Oct 25 – 31), so its dates are that week's. */}
       {weeks.map((w) => (
-        <th key={w} scope="col" data-current={w === thisWeek ? '' : undefined} data-running={w === addWeeks(thisWeek, 1) ? '' : undefined} onMouseEnter={(e) => onTip?.(w, e.currentTarget)} onMouseLeave={() => onTip?.(null)} className={cn(top, mode === 'sticky' && 'z-20', 'px-2 py-2 text-right border-b border-outline-variant whitespace-nowrap min-w-[3.5rem]', w === thisWeek ? 'bg-primary-container text-on-primary-container' : 'bg-surface-container-low text-on-surface-variant')}>
-          <span className="block text-label-md">{weekTag(w)}</span>
-          <span className="block text-label-sm font-normal">
-            <span aria-hidden>{weekStartLabel(addWeeks(w, -1))}</span>
-            {mode !== 'copy' && <span className="sr-only">, numbers of {weekDays(addWeeks(w, -1))}{w === thisWeek ? ', this week' : w > thisWeek ? ', upcoming' : ''}</span>}
-          </span>
+        <th key={w} scope="col" data-current={w === thisWeek ? '' : undefined} data-running={w === running ? '' : undefined} onMouseEnter={(e) => onTip?.(w, e.currentTarget)} onMouseLeave={() => onTip?.(null)} className={cn(top, mode === 'sticky' && 'z-20', 'px-2 py-2 text-right border-b border-outline-variant whitespace-nowrap', daily ? 'min-w-[3rem]' : 'min-w-[3.5rem]', daily && isSunday(w) && 'border-l', w === thisWeek ? 'bg-primary-container text-on-primary-container' : daily && isWeekend(w) ? 'bg-surface-container text-on-surface-variant' : 'bg-surface-container-low text-on-surface-variant')}>
+          {daily ? (
+            <>
+              <span className="block text-label-md">{dayName(w)}</span>
+              <span className="block text-label-sm font-normal">
+                <span aria-hidden>{dayShort(w)}</span>
+                {mode !== 'copy' && <span className="sr-only">, {dayLong(w)}{w === thisWeek ? ', today' : w > thisWeek ? ', upcoming' : ''}</span>}
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="block text-label-md">{weekTag(w)}</span>
+              <span className="block text-label-sm font-normal">
+                <span aria-hidden>{weekStartLabel(addWeeks(w, -1))}</span>
+                {mode !== 'copy' && <span className="sr-only">, numbers of {weekDays(addWeeks(w, -1))}{w === thisWeek ? ', this week' : w > thisWeek ? ', upcoming' : ''}</span>}
+              </span>
+            </>
+          )}
         </th>
       ))}
     </tr>
@@ -243,7 +273,7 @@ function OwnerBadge({ label }) {
   );
 }
 
-function ValueCell({ metric, week, row, current, running, editable, onSave }) {
+function ValueCell({ metric, week, row, current, running, editable, daily = false, onSave }) {
   const [draft, setDraft] = useState(null); // text while editing
   const [saving, setSaving] = useState(false);
   const [reading, setReading] = useState(false); // a long note open in full
@@ -251,11 +281,15 @@ function ValueCell({ metric, week, row, current, running, editable, onSave }) {
   // A week in progress is never judged against the target: sales at mid-week would always miss it.
   const ok = running ? null : meetsTarget(metric, row?.value);
   // On / off target is the number's own color over a faint fill of its cell; any other cell keeps only the tint of the week under review.
-  const column = ok === true ? 'bg-success-tint' : ok === false ? 'bg-error-tint' : current ? 'bg-primary-container/25' : '';
+  const column = ok === true ? 'bg-success-tint' : ok === false ? 'bg-error-tint' : current ? 'bg-primary-container/25' : daily && isWeekend(week) ? 'bg-surface-container-low' : '';
+  // A day-by-day tab: a week starts at the line before its Sunday.
+  const edge = daily && isSunday(week) ? 'border-l' : '';
+  // "So far": the PIM's number of the column in progress. On a day-by-day tab people type today's own numbers too — those are final.
+  const soFarNow = running && (!daily || row?.origin === 'auto');
   const ink = ok === true ? 'text-success' : ok === false ? 'text-error' : '';
   const isText = metric.unit === 'text' || (row?.value == null && row?.note);
   const longNote = isText && shown.length > 7;
-  const label = `${metric.name}, ${weekTag(week)} (numbers of ${weekRange(addWeeks(week, -1))})`;
+  const label = daily ? `${metric.name}, ${dayTag(week)}` : `${metric.name}, ${weekTag(week)} (numbers of ${weekRange(addWeeks(week, -1))})`;
 
   async function commit() {
     const text = draft;
@@ -282,16 +316,17 @@ function ValueCell({ metric, week, row, current, running, editable, onSave }) {
               <span className="sr-only">{shown}</span>
             </>
           ) : (
-            <span className={cn('whitespace-nowrap', isText ? 'text-left' : 'tabular-nums', running && 'italic text-on-surface-variant')}>{shown}</span>
+            <span className={cn('whitespace-nowrap', isText ? 'text-left' : 'tabular-nums', soFarNow && 'italic text-on-surface-variant')}>{shown}</span>
           )}
         </span>
       )}
       {ok != null && <span className="sr-only">{ok ? ' — meets the target' : ' — misses the target'}</span>}
       {row?.origin === 'auto' && <span className="sr-only"> — filled by the PIM</span>}
-      {running && row && <span className="sr-only"> — so far this week</span>}
+      {soFarNow && row && <span className="sr-only">{daily ? ' — so far today' : ' — so far this week'}</span>}
     </>
   );
-  const soFar = running && row ? `So far: ${weekSoFar(addWeeks(week, -1))} · updated ${new Date(row.updated_at).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` : null;
+  const updated = row ? new Date(row.updated_at).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : '';
+  const soFar = soFarNow && row ? (daily ? `So far today · updated ${updated}` : `So far: ${weekSoFar(addWeeks(week, -1))} · updated ${updated}`) : null;
   const title = [soFar, ok === true ? 'On target' : ok === false ? 'Off target' : null, row?.note && row?.value != null ? row.note : isText ? shown : null, row?.origin === 'auto' ? 'Filled by the PIM' : null].filter(Boolean).join(' · ') || undefined;
 
   if (draft != null) {
@@ -300,7 +335,7 @@ function ValueCell({ metric, week, row, current, running, editable, onSave }) {
       // height): typing a number never widens the column or moves the row
       // (user, 2026-11-05). size={1}: an input's default 20-character width
       // would otherwise count in the table's column sizing.
-      <td className={cn('border-b border-outline-variant p-0', column)}>
+      <td className={cn('border-b border-outline-variant p-0', column, edge)}>
         <input
           autoFocus
           size={1}
@@ -318,7 +353,7 @@ function ValueCell({ metric, week, row, current, running, editable, onSave }) {
     );
   }
   return (
-    <td className={cn('border-b border-outline-variant', column, ink)} title={title}>
+    <td className={cn('border-b border-outline-variant', column, ink, edge)} title={title}>
       {longNote ? (
         // A long note (the AI's "Actions taken" note, a typed comment) opens in
         // full to read or copy (user, 2026-11-05); Edit is in the dialog when the cell is editable.
@@ -345,7 +380,7 @@ function ValueCell({ metric, week, row, current, running, editable, onSave }) {
       {reading && (
         <NoteDialog
           title={metric.name}
-          subtitle={`${weekTag(week)} · numbers of ${weekRange(addWeeks(week, -1))}${row?.origin === 'auto' ? ' · written by the PIM' : ''}`}
+          subtitle={`${daily ? dayLong(week) : `${weekTag(week)} · numbers of ${weekRange(addWeeks(week, -1))}`}${row?.origin === 'auto' ? ' · written by the PIM' : ''}`}
           text={shown}
           onClose={() => setReading(false)}
           onEdit={editable ? () => { setReading(false); setDraft(toInput(metric.unit, row)); } : null}

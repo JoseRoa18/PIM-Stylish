@@ -10,12 +10,14 @@
 //     its product reviews;
 //   - the PIM's tables: stock, the obsolete mark, the Activity Log, prices and
 //     promotions.
-// ShipStation is NOT a source of the ScoreCard (user, 2026-11-17: "Desconecta
-// ShipStation de EOS ScoreCard … de cualquier item o KPI"): nothing here reads
-// public.shipstation_labels. The numbers that came from its labels — on-time
-// and late shipping, the Operations tab's label costs, orders processed and
-// shipping times — are typed by their people, and "# SKUs with No
-// Profitability" compares the price with Odoo's cost alone.
+// ShipStation's labels (public.shipstation_labels) are read for the Operations
+// tab ONLY (user, 2026-12-03: "orders processed debe traerse de ShipStation y la
+// de costo por etiqueta", "same day shipping debe traerse automáticamente"):
+// the orders processed, the cost per label and when an order shipped. On the
+// marketplace tabs they are no source since 2026-11-17 ("Desconecta ShipStation
+// de EOS ScoreCard … de cualquier item o KPI"): on-time and late shipping are
+// typed there, and "# SKUs with No Profitability" compares the price with
+// Odoo's cost alone.
 // It writes scorecard_values with origin 'auto' for the rows whose auto_key
 // is one of SERVER_KEYS; the browser works out the others (Price Alignment,
 // promotions — src/features/scorecard/lib/autoMetrics.js).
@@ -27,9 +29,15 @@
 // The Operations tab (board "operations", a department's, 2026-11-16) is filled
 // here too, when it is asked for by name: its rows' numbers are worked out by
 // _shared/scorecardOperations.ts with this function's own tools (Odoo's
-// orders, returns, manufacturing orders and counts, WeCare, the PIM's stock).
+// orders, returns, manufacturing orders and counts, ShipStation's labels,
+// WeCare, the PIM's stock). With it go the day-by-day numbers of the
+// "Operations · Detailed" tab (board "operations_daily", table
+// scorecard_daily_values): the last `days` Eastern days, today included — 14
+// unless asked, 3 in a `running: "only"` call — always replaced, since those
+// rows are the PIM's; `daily: "only"` works out nothing else, `daily: false`
+// leaves them out.
 //
-// Body: { mode: "fill" | "preview", boards?: string[], backfill?: number, refresh?: number, running?: true | "only" }
+// Body: { mode: "fill" | "preview", boards?: string[], backfill?: number, refresh?: number, running?: true | "only", daily?: "only" | false, days?: number }
 //   running  — also the column of the week now running (its numbers so far,
 //              user 2026-11-06: updated every 3 hours by the cron), replaced
 //              every time; "only" = that column alone. Read-today rows (stock,
@@ -52,7 +60,7 @@ import { priceOff } from "../_shared/priceTolerance.js";
 import { promoWindow, windowContains, prevPeriod, periodOfDay, PROMO_DATE_COLUMNS } from "../_shared/promoCalendar.ts";
 import { alignTargets, createPriceAlignment } from "../_shared/priceAlignmentReport.js";
 import { createScorecardLive, LIVE_KEYS } from "../_shared/scorecardLive.js";
-import { OPS_BOARD, OPS_KEYS, operationsValues } from "../_shared/scorecardOperations.ts";
+import { OPS_BOARD, OPS_KEYS, OPS_DAILY_BOARD, OPS_DAILY_KEYS, operationsValues, operationsDailyValues } from "../_shared/scorecardOperations.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -152,6 +160,9 @@ const SNAPSHOT_KEYS = new Set(["oos_loss", "obsolete_skus", "reviews_5plus", "no
 const WIX_KEYS = ["cancel_rate", "odr", "returns_not_received"];
 const SETTINGS_KEY = "scorecard_fill";
 const FIRST_COLUMN = "2026-11-01"; // W44: the scorecard starts there
+const FIRST_DAY = "2026-10-25";    // its first day of numbers: the day-by-day tab starts there
+// On time = fully shipped by the end of the 2nd business day after the order (the Operations tab's "Processed on time").
+const SHIP_BUSINESS_DAYS = 2;
 // "# Listings Optimized per Week" on the marketplaces (user, 2026-11-16: "lo que el PIM envía o exporta"): the
 // listing files downloaded from the PIM are noted in the Activity Log from this day on, so a week that ended
 // before it has no number there — the PIM did not see it — instead of a 0.
@@ -162,6 +173,7 @@ const DAY = 86400000;
 const addDays = (d: string, n: number) => new Date(Date.parse(`${d}T00:00:00Z`) + n * DAY).toISOString().slice(0, 10);
 const etDayFmt = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Toronto" });
 const etToday = () => etDayFmt.format(new Date());
+const etDayOf = (iso: string) => etDayFmt.format(new Date(iso));
 const weekday = (d: string) => new Date(`${d}T00:00:00Z`).getUTCDay(); // 0 Sunday
 const sundayOf = (d: string) => addDays(d, -weekday(d));
 /**
@@ -191,8 +203,42 @@ const inWeek = (iso: string | null | undefined, fromDay: string, toDay: string) 
   const t = Date.parse(iso);
   return t >= etMs(fromDay) && t < etMs(toDay);
 };
+/** End (exclusive, ms) of the Nth business day after the order's Eastern day (N = 2 unless another is asked for). */
+function shipDeadline(orderIso: string, days = SHIP_BUSINESS_DAYS): number {
+  let d = etDayOf(orderIso);
+  for (let n = 0; n < days;) {
+    d = addDays(d, 1);
+    const w = weekday(d);
+    if (w !== 0 && w !== 6) n += 1;
+  }
+  return etMs(addDays(d, 1));
+}
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const ratio = (a: number, b: number) => (b ? Math.round((a / b) * 10000) / 10000 : null);
+/**
+ * Of these orders: how many were fully shipped by their deadline, and how many
+ * after it — or not yet, with the deadline gone. An order with nothing to ship
+ * from our warehouses, or with no label to date it, is left out; the others
+ * are still in time. One still open in Odoo 14 days after it was placed is
+ * left out too: the marketplace cancelled it and Odoo was not told (it would
+ * read as late for ever) — a backorder that ships later counts as late then.
+ * `now`: the moment the labels are known up to. `deadlineOf`: the rule (the
+ * end of the 2nd business day unless another is given).
+ */
+function shipTally(ids: Iterable<number>, shipped: Map<number, { done: string | null; any: boolean; unknown?: boolean }>, orderDate: Map<number, string>, now: number, diag: Record<string, any>, deadlineOf: (orderIso: string) => number = shipDeadline) {
+  let onTime = 0;
+  let late = 0;
+  for (const id of ids) {
+    const s = shipped.get(id);
+    if (!s?.any || s.unknown) continue; // nothing to ship from our warehouses, or no label to date it
+    const placedAt = Date.parse(orderDate.get(id)!);
+    const deadline = deadlineOf(orderDate.get(id)!);
+    if (s.done) { if (Date.parse(s.done) < deadline) onTime += 1; else late += 1; } else if (now >= deadline) {
+      if (now - placedAt <= 14 * DAY) late += 1; else diag.openPast14Days = (diag.openPast14Days ?? 0) + 1;
+    }
+  }
+  return { onTime, late };
+}
 
 // ---- Odoo (JSON-RPC, read only) ----------------------------------------------
 type Odoo = (model: string, method: string, args: unknown[], kwargs?: Record<string, unknown>) => Promise<any>;
@@ -568,6 +614,58 @@ async function productsWithReviews(siteKey: string, skuByWixId: Map<string, stri
   return [...perSku.values()].filter((n) => n > 5).length;
 }
 
+// ---- ShipStation labels (copied into the PIM by shipstation-labels-sync): the Operations tab only --------
+type Admin = ReturnType<typeof createClient>;
+interface LabelRow { tracking_number: string; created_at: string }
+const trackingRefs = (ref: string | false | null | undefined) => String(ref || "").split(/[,;\s]+/).map((t) => t.trim()).filter(Boolean);
+/** The labels of these tracking numbers (not voided, not return labels): the earliest per number. */
+async function labelsFor(admin: Admin, trackings: string[]): Promise<Map<string, LabelRow>> {
+  const out = new Map<string, LabelRow>();
+  const unique = [...new Set(trackings)];
+  for (let i = 0; i < unique.length; i += 200) {
+    const { data, error } = await admin.from("shipstation_labels").select("tracking_number, created_at")
+      .in("tracking_number", unique.slice(i, i + 200)).eq("voided", false).eq("is_return", false);
+    if (error) throw error;
+    for (const l of (data ?? []) as LabelRow[]) {
+      const prev = out.get(l.tracking_number);
+      if (!prev || l.created_at < prev.created_at) out.set(l.tracking_number, l);
+    }
+  }
+  return out;
+}
+/**
+ * When each order was FULLY shipped, from its deliveries' ShipStation labels
+ * (user, 2026-11-05: the real data — Odoo dated a batch of June–August
+ * deliveries Oct 16, the day someone validated them). A delivery is shipped
+ * when its label was made; done in Odoo without a label we know (a pickup, a
+ * label made outside ShipStation) = unknown, and the order is left out
+ * rather than guessed; not done and no label = not shipped yet.
+ */
+async function shippedAt(odoo: Odoo, admin: Admin, orders: { id: number; pickings: number[] }[], diag: Record<string, any>): Promise<Map<number, { done: string | null; any: boolean; unknown: boolean }>> {
+  const ids = orders.flatMap((o) => o.pickings);
+  const picks: { id: number; picking_type_code: string; state: string; return_id: [number, string] | false; carrier_tracking_ref: string | false }[] = [];
+  for (let i = 0; i < ids.length; i += 400) {
+    picks.push(...await odoo("stock.picking", "read", [ids.slice(i, i + 400)], { fields: ["picking_type_code", "state", "return_id", "carrier_tracking_ref"] }));
+  }
+  const byId = new Map(picks.map((p) => [p.id, p]));
+  const labels = await labelsFor(admin, picks.flatMap((p) => trackingRefs(p.carrier_tracking_ref)));
+  const out = new Map<number, { done: string | null; any: boolean; unknown: boolean }>();
+  for (const o of orders) {
+    const outgoing = o.pickings.map((id) => byId.get(id)).filter((p) => p && p.picking_type_code === "outgoing" && !p.return_id && p.state !== "cancel");
+    if (!outgoing.length) { out.set(o.id, { done: null, any: false, unknown: false }); continue; }
+    let unknown = false;
+    let pending = false;
+    let last = "";
+    for (const p of outgoing) {
+      const times = trackingRefs(p!.carrier_tracking_ref).map((t) => labels.get(t)?.created_at).filter(Boolean) as string[];
+      if (times.length) { const t = times.sort()[0]; if (t > last) last = t; } else if (p!.state === "done") unknown = true; else pending = true;
+    }
+    if (unknown) diag.shipNoLabel = (diag.shipNoLabel ?? 0) + 1;
+    out.set(o.id, { done: !unknown && !pending ? last : null, any: true, unknown });
+  }
+  return out;
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
   const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -597,6 +695,9 @@ Deno.serve(async (req) => {
     // The Operations tab (a department's, not a marketplace's): only when it is
     // asked for by name — its own cron and its "Refresh PIM numbers".
     const wantsOps = Array.isArray(body.boards) && body.boards.includes(OPS_BOARD);
+    // Its day-by-day tab goes with it unless `daily` is false; "only" works out nothing but those days.
+    const dailyOnly = wantsOps && body.daily === "only";
+    const wantsDaily = wantsOps && body.daily !== false;
     const backfill = Math.max(0, Math.min(26, Number(body.backfill) || 0));
     const refresh = Math.max(0, Math.min(backfill, Number(body.refresh) || 0));
     const today = etToday();
@@ -653,6 +754,10 @@ Deno.serve(async (req) => {
     const oldest = loop.at(-1)!;
     const newest = loop[0];
     const out: { metricId: string; board: string; market: string; name: string; key: string; week: string; value: number | null; note?: string | null }[] = [];
+    // The day-by-day tab of Operations: its values, the days worked out and the rows they belong to.
+    let daily: { metricId: string; board: string; market: string; name: string; key: string; day: string; value: number }[] = [];
+    let days: string[] = [];
+    let dayRowIds: string[] = [];
     const diagnostics: Record<string, Record<string, any>> = {};
 
     for (const board of boards) {
@@ -1136,11 +1241,30 @@ Deno.serve(async (req) => {
       }
       const diag: Record<string, any> = {};
       diagnostics[OPS_BOARD] = diag;
-      if (rows.length) {
-        out.push(...await operationsValues({
-          admin, odoo, rows, loop, thisColumn, runColumn, diag,
-          tools: { addDays, etMidnightUtc, isoOf, etMs, round2, ratio, receivedReturns, costsBySku, usdPerUnit },
-        }));
+      const tools = { addDays, etMidnightUtc, isoOf, etMs, etDayOf, weekday, round2, ratio, shippedAt, shipDeadline, shipTally, receivedReturns, costsBySku, usdPerUnit };
+      // When ShipStation's labels were last copied: an order without a label is late only once its deadline is
+      // before that, and a day after it has no count of labels yet.
+      const { data: syncRow } = await admin.from("app_settings").select("value").eq("key", "shipstation_labels_sync").maybeSingle();
+      const syncedAt = syncRow?.value?.ok && syncRow.value.at ? Date.parse(syncRow.value.at) : NaN;
+      const labelsAt = Number.isFinite(syncedAt) ? Math.min(Date.now(), syncedAt) : Date.now();
+      diag.labelsCopiedAt = new Date(labelsAt).toISOString();
+      if (rows.length && !dailyOnly) {
+        out.push(...await operationsValues({ admin, odoo, rows, loop, thisColumn, runColumn, now: labelsAt, diag, tools }));
+      }
+      if (wantsDaily) {
+        const { data: dayRows, error: dErr } = await admin.from("scorecard_metrics").select("id, market, name, auto_key").eq("board", OPS_DAILY_BOARD).in("auto_key", OPS_DAILY_KEYS).eq("archived", false);
+        if (dErr) throw dErr;
+        const dRows = [...(dayRows ?? [])];
+        if (mode === "preview" && Array.isArray(body.assume)) {
+          for (const [i, a] of (body.assume as { board: string; market: string | null; key: string }[]).entries()) {
+            if (a.board === OPS_DAILY_BOARD && OPS_DAILY_KEYS.includes(a.key)) dRows.push({ id: `assume-day-${i}`, market: a.market ?? null, name: `(assumed) ${a.key}`, auto_key: a.key });
+          }
+        }
+        // The last `days` Eastern days, today included, never before the scorecard's first day.
+        const span = Math.max(1, Math.min(120, Number(body.days) || (body.running === "only" ? 3 : 14)));
+        days = Array.from({ length: span }, (_, i) => addDays(today, i - span + 1)).filter((d) => d >= FIRST_DAY);
+        dayRowIds = dRows.map((r) => r.id).filter((id) => !String(id).startsWith("assume"));
+        if (dRows.length) daily = await operationsDailyValues({ admin, odoo, rows: dRows, days, labelsAt, diag, tools });
       }
     }
 
@@ -1192,9 +1316,26 @@ Deno.serve(async (req) => {
         if (error) throw error;
       }
       written = current.length + past.length;
+      // The day-by-day rows are the PIM's: every day worked out is replaced, and a number the PIM wrote for a day
+      // that has none now (a weekend without work, a label voided since) goes.
+      if (days.length && dayRowIds.length) {
+        const fresh = new Set(daily.map((v) => `${v.metricId}|${v.day}`));
+        const { data: had, error: hErr } = await admin.from("scorecard_daily_values").select("metric_id, day").in("metric_id", dayRowIds).gte("day", days[0]).lte("day", days.at(-1)!).eq("origin", "auto");
+        if (hErr) throw hErr;
+        for (const h of (had ?? []).filter((x) => !fresh.has(`${x.metric_id}|${x.day}`))) {
+          const { error } = await admin.from("scorecard_daily_values").delete().eq("metric_id", h.metric_id).eq("day", h.day).eq("origin", "auto");
+          if (error) throw error;
+        }
+        const rowsToWrite = daily.filter((v) => !String(v.metricId).startsWith("assume")).map((v) => ({ metric_id: v.metricId, day: v.day, value: v.value, note: null, origin: "auto" }));
+        for (let i = 0; i < rowsToWrite.length; i += 500) {
+          const { error } = await admin.from("scorecard_daily_values").upsert(rowsToWrite.slice(i, i + 500), { onConflict: "metric_id,day" });
+          if (error) throw error;
+        }
+        written += rowsToWrite.length;
+      }
       await admin.from("app_settings").upsert({ key: SETTINGS_KEY, value: { at: new Date().toISOString(), ok: true, boards: wantsOps ? [...boards, OPS_BOARD] : boards, column: thisColumn, running: running ? body.running : false, backfill, refresh, values: written } }, { onConflict: "key" });
     }
-    return json({ ok: true, mode, column: thisColumn, dataWeek: [addDays(thisColumn, -7), addDays(thisColumn, -1)], ...(running ? { runningColumn: runColumn, runningSince: thisColumn } : {}), backfill, refresh, written, replacedTyped: replacedCount, values: out, ...(mode === "preview" ? { diagnostics } : {}) });
+    return json({ ok: true, mode, column: thisColumn, dataWeek: [addDays(thisColumn, -7), addDays(thisColumn, -1)], ...(running ? { runningColumn: runColumn, runningSince: thisColumn } : {}), backfill, refresh, written, replacedTyped: replacedCount, values: out, ...(days.length ? { days: [days[0], days.at(-1)], daily } : {}), ...(mode === "preview" ? { diagnostics } : {}) });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     await admin.from("app_settings").upsert({ key: SETTINGS_KEY, value: { at: new Date().toISOString(), ok: false, error: message } }, { onConflict: "key" });

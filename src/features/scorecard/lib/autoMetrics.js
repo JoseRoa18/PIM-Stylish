@@ -74,9 +74,24 @@ export const AUTO_KEYS = {
   ops_care_tickets_closed: { label: 'Tickets closed — WeCare: the customers\' tickets closed in the week, automated notifications left out', unit: 'number', server: true, ops: true },
   ops_care_resolution_hours: { label: 'Resolution time — WeCare: hours from a ticket\'s creation to its closing, for the tickets closed in the week (the clock runs nights and weekends, as on WeCare\'s dashboard)', unit: 'hours', server: true, ops: true },
   ops_care_csat: { label: 'Customer satisfaction — WeCare\'s survey: share of the week\'s answers rating 4 or 5 of 5', unit: 'percent', server: true, ops: true },
-  // Typed since 2026-11-17, when ShipStation left the ScoreCard (their keys are gone): cost per label, orders
-  // processed, return label cost, same-day shipping, processed on time, not processed in 24 h, and each
-  // marketplace's on-time shipping.
+  // ShipStation's labels, back on this tab (user, 2026-12-03, the Operations meeting's notes: "orders processed debe
+  // traerse de ShipStation y la de costo por etiqueta, tanto en Canadá como USA", "same day shipping debe traerse
+  // automáticamente"). They had left the whole ScoreCard on 2026-11-17; the marketplace tabs' on-time rows and the
+  // cost of a return label stay typed.
+  ops_orders_processed: { label: 'Orders processed — the shipping labels made in the week on the country\'s ShipStation account (return labels left out)', unit: 'number', server: true, ops: true },
+  ops_label_cost: { label: 'Cost per label — ShipStation: Canada, the week\'s label cost ÷ every label made (the marketplaces\' prepaid ones included); USA, the average of the labels we paid for', unit: 'money', server: true, ops: true },
+  ops_on_time: { label: 'Processed on time — the week\'s orders we ship that were fully labelled by the end of the 2nd business day (Odoo orders, ShipStation labels)', unit: 'percent', server: true, ops: true },
+  ops_late_24h: { label: 'Not processed in 24 h — the week\'s orders not fully labelled by the end of the next business day (Odoo orders, ShipStation labels)', unit: 'number', server: true, ops: true },
+  // Same-day shipping, one row per marketplace: of the orders that came into Odoo in the week and shipped, the share
+  // labelled the same Eastern day they came in. One not labelled yet is not counted until it is.
+  ops_sameday_homedepot: { label: 'Same-day shipping, Home Depot — of its orders that came into Odoo in the week and shipped, the share labelled the same day they came in (ShipStation labels)', unit: 'percent', server: true, ops: true },
+  ops_sameday_rona: { label: 'Same-day shipping, Rona — of its orders that came into Odoo in the week and shipped, the share labelled the same day they came in (ShipStation labels)', unit: 'percent', server: true, ops: true },
+  ops_sameday_amazon: { label: 'Same-day shipping, Amazon — of the Amazon orders we ship (FBM) that came into Odoo in the week and shipped, the share labelled the same day they came in (ShipStation labels)', unit: 'percent', server: true, ops: true },
+  ops_sameday_wayfair: { label: 'Same-day shipping, Wayfair — of its orders that came into Odoo in the week and shipped, the share labelled the same day they came in (ShipStation labels)', unit: 'percent', server: true, ops: true },
+  ops_sameday_walmart: { label: 'Same-day shipping, Walmart — of its orders that came into Odoo in the week and shipped with a label of ours, the share labelled the same day they came in (ShipStation labels)', unit: 'percent', server: true, ops: true },
+  ops_sameday_bestbuy: { label: 'Same-day shipping, Best Buy — of its orders that came into Odoo in the week and shipped, the share labelled the same day they came in (ShipStation labels)', unit: 'percent', server: true, ops: true },
+  ops_sameday_lowes: { label: 'Same-day shipping, Lowe\'s — of its orders that came into Odoo in the week and shipped, the share labelled the same day they came in (ShipStation labels)', unit: 'percent', server: true, ops: true },
+  ops_sameday_bbb: { label: 'Same-day shipping, BB&B / Overstock — of their orders that came into Odoo in the week and shipped, the share labelled the same day they came in (ShipStation labels)', unit: 'percent', server: true, ops: true },
   ops_returns_processed: { label: 'Returns processed — the returns Odoo received at the country\'s warehouse in the week', unit: 'number', server: true, ops: true },
   ops_returns_to_stock: { label: 'Returns back to stock — share of the units Odoo received back that went to stock', unit: 'percent', server: true, ops: true },
   ops_returns_to_openbox: { label: 'Returns to Open Box — share of the units Odoo received back that went to Open Box', unit: 'percent', server: true, ops: true },
@@ -103,6 +118,12 @@ export const AUTO_KEYS = {
   ops_doi_a919kit: { label: 'A-919KIT days of inventory — Odoo\'s replenishment report at the country\'s warehouse, on hand + transit', unit: 'days', server: true, ops: true },
   ops_inventory_excess: { label: 'Inventory excess over 180 days — sinks and faucets on hand beyond 180 days of sales, at Odoo\'s average cost', unit: 'money', server: true, ops: true },
   ops_obsolete_value: { label: 'Obsolete inventory — units on hand of the products marked obsolete in the PIM, at Odoo\'s average cost', unit: 'money', server: true, ops: true },
+  // The "Operations · Detailed" tab, day by day (user, 2026-12-03): `daily` keys are offered on a day-by-day tab
+  // only. Each is the day's share of a weekly row, so a week's days add up to the weekly number.
+  opsd_orders_processed: { label: 'Orders processed — the shipping labels made that day on the country\'s ShipStation account (return labels left out)', unit: 'number', server: true, ops: true, daily: true },
+  opsd_returns_completed: { label: 'Returns completed — the returns Odoo received that day at the country\'s warehouse', unit: 'number', server: true, ops: true, daily: true },
+  opsd_assembly_sinks: { label: 'Sinks assembled — units of sinks assembled that day at the country\'s warehouse (Odoo\'s manufacturing orders)', unit: 'number', server: true, ops: true, daily: true },
+  opsd_assembly_versa: { label: 'Versa assemblies — units of S-6 sinks assembled that day at the country\'s warehouse (Odoo\'s manufacturing orders)', unit: 'number', server: true, ops: true, daily: true },
   // A row that repeats another tab's (user, 2026-11-23, about Operations' Amazon FBA inventory rows: "se debe
   // traer ya del tab de Amazon de cada país y colocarle el mismo nombre"): scorecard_metrics.copy_of names the
   // row it repeats, and the database copies each number the moment it is saved there (trigger
