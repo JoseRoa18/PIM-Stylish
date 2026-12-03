@@ -87,6 +87,7 @@ import { scheduledDiscountClears } from '@/features/pricing/lib/bestBuyFix';
 import { DEAL_API_CHANNELS, goesToApiChannels, channelDealsLive } from '@/features/pricing/api/channelDeals';
 import { OVERVIEW_SEGMENTS, alignmentSummary } from '@/features/pricing/lib/alignmentSummary';
 import { alignTiles, priceSide, PRICE_SIDE_LABEL } from '@/features/pricing/lib/alignmentTiles';
+import { buyBoxOffers, offerText, isOwnSeller } from '@/features/pricing/lib/buyBox';
 import { TOLERANCE_FROM, TOLERANCE_HIGH, TOLERANCE_LOW } from '@/features/pricing/lib/priceTolerance';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { startTask } from '@/lib/taskProgress';
@@ -973,6 +974,7 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                   result.readBeforeChange ? `${result.readBeforeChange} read before the expected price changed (a promotion started or ended), left out until read again` : null,
                   result.soldOut ? `${result.soldOut} sold out without a price` : null,
                   result.soldOutNoStock ? `${result.soldOutNoStock} sold out on the store with none in our warehouse, left out` : null,
+                  result.buyBoxLost ? `${result.buyBoxLost} without the Buy Box (no featured offer), left out` : null,
                   result.noPrice ? `${result.noPrice} read without a price` : null,
                   // Never when or how the pages are read (user, 2026-11-24: "son reglas internas del sistema").
                 ].filter(Boolean).join(' · ')
@@ -1158,8 +1160,80 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
               </div>
             </div>
           )}
+
+          <BuyBoxLostList cfg={cfg} entries={(result.leftOut ?? []).filter((e) => e.reason === 'buy_box_lost')} money={money} />
         </>
       )}
+    </div>
+  );
+}
+
+// Amazon's lost Buy Boxes (user, 2026-12-03: a page with no featured offer is
+// a lost Buy Box, and the offers behind "See All Buying Options" are to be
+// seen). They are in no tile and no score, like every page without a featured
+// price: this list says which products they are, what each offer behind the
+// button costs and who sells it, next to the price the PIM expects.
+function BuyBoxLostList({ cfg, entries, money }) {
+  if (!entries.length) return null;
+  const currency = cfg.market === 'us' ? 'USD' : 'CAD';
+  const rows = [...entries].sort((a, b) => a.sku.localeCompare(b.sku));
+  const th = 'sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant px-4 py-2.5 font-medium';
+  return (
+    <div className="space-y-2">
+      <div>
+        <h3 className="text-title-md text-on-surface font-medium">Buy Box lost ({rows.length})</h3>
+        <p className="text-body-sm text-on-surface-variant mt-0.5">
+          {cfg.short} shows no featured offer for these products: a shopper has to open “See All Buying Options”. They are in no count above.
+        </p>
+      </div>
+      <div className="relative overflow-auto max-h-[50vh] rounded-xl border border-outline-variant" data-lenis-prevent tabIndex={0}>
+        <table className="w-full text-body-sm">
+          <thead>
+            <tr className="text-on-surface-variant text-label-md">
+              <th className={`${th} text-left`}>SKU</th>
+              <th className={`${th} text-left`}>Offers behind the button</th>
+              <th className={`${th} text-right`}>Expected</th>
+              <th className={`${th} text-left`}>Page</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((e) => {
+              const offers = buyBoxOffers({ offers: e.offers });
+              return (
+                <tr key={e.sku} className="border-t border-outline-variant/40 odd:bg-surface-container-low/30 align-top">
+                  <td className="px-4 py-2">
+                    <Link to={`/catalog/${e.sku}`} className="inline-block py-[3px] -my-[3px] font-mono text-on-surface hover:text-primary hover:underline">{e.sku}</Link>
+                  </td>
+                  <td className="px-4 py-2 text-on-surface">
+                    {offers.length
+                      ? (
+                        <ul className="space-y-0.5">
+                          {offers.map((o, i) => (
+                            <li key={i} className="tabular-nums">
+                              {offerText(o, currency)}
+                              {o.seller && !isOwnSeller(o.seller) && <span className="ml-2 px-1.5 py-0.5 rounded text-label-md bg-tertiary-container/60 text-on-tertiary-container">Another seller</span>}
+                            </li>
+                          ))}
+                        </ul>
+                      )
+                      : <span className="text-on-surface-variant">The offers could not be read yet</span>}
+                  </td>
+                  <td className="px-4 py-2 text-right tabular-nums font-semibold text-on-surface whitespace-nowrap">{e.expected != null ? money(e.expected) : '—'}</td>
+                  <td className="px-4 py-2 whitespace-nowrap">
+                    {e.url ? (
+                      <a href={e.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary underline underline-offset-2">
+                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                        Open
+                        <span className="sr-only"> the {cfg.short} page of {e.sku}</span>
+                      </a>
+                    ) : '—'}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

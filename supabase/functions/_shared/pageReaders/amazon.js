@@ -124,6 +124,18 @@ function readAmazon(html, url) {
   const foreignExit = !deliverTo || !market ? null
     : market === 'us' ? !/\b\d{5}\b|United States|USA/i.test(deliverTo) : !/\b[A-Z]\d[A-Z]\b|Canada/i.test(deliverTo);
 
+  // The Buy Box (user, 2026-12-03: a page without a featured offer is a LOST BUY BOX). Amazon then draws its
+  // "unqualified" buy box — the button "See All Buying Options" (id buybox-see-all-buying-choices) where Add to
+  // Cart would be — with the offers behind it; a product nobody can sell draws "Currently unavailable" (id
+  // outOfStock) and no such button. The words "No featured offers available" are on both pages (the quick-view
+  // summary), so they tell nothing apart. A visitor outside the store's country gets that same button for another
+  // reason (the offers do not ship there): only a page read from inside the country can say.
+  //   true = lost · false = not lost (its featured offer is there, or nobody can sell it) · null = this copy cannot tell
+  const buyBoxLost = foreignExit !== false ? null
+    : inStock === false ? false
+    : !core && /id="buybox-see-all-buying-choices"/.test(html) ? true
+    : core && /id="add-to-cart-button"/.test(html) ? false : null;
+
   // Each option is an ASIN of its own: amazon.<market>/dp/<ASIN>, named by its twister labels.
   const site = market === 'ca' ? 'https://www.amazon.ca' : market === 'us' ? 'https://www.amazon.com' : null;
   const optionLinks = site ? others.filter(([asin]) => /^[A-Z0-9]{10}$/.test(asin)).map(([asin, labels]) => {
@@ -134,8 +146,56 @@ function readAmazon(html, url) {
     ids, options, optionLinks, price: core?.amount ?? null, wasPrice: core?.was ?? null, currency: core ? currencyOf(core.text, cartCode, market) : null,
     inStock, itemId, movedFrom, source: ['details', core && `price:${core.block}`].filter(Boolean).join('+'),
     // Extra fields (not in the PageRead contract): the other options' ASINs, coupon, buy box seller, delivery place.
-    optionItemIds: others.map(([asin]) => asin), coupon, seller, deliverTo, foreignExit,
+    optionItemIds: others.map(([asin]) => asin), coupon, seller, deliverTo, foreignExit, buyBoxLost,
   };
+}
+
+// ---------------------------------------------------------------- the offers behind "See All Buying Options"
+// Amazon's "all offers" panel (the address is buyBox.js amazonOffersUrl): the featured offer, when there is
+// one, in <div id="aod-pinned-offer"> — empty on a page that lost its Buy Box — and every other offer in a
+// <div id="aod-offer">. Each offer: its price (the price-to-pay span), the delivery charge the panel names
+// (data-csa-c-delivery-price: "$15", "FREE" — the first of the block; the second is the faster delivery), who
+// ships it (aod-offer-shipsFrom) and who sells it (aod-offer-soldBy: a link for a seller, plain text for
+// Amazon), and its condition (aod-offer-heading). Read by ids, never by words: the panel comes in English,
+// French or Spanish. Checked 2026-12-03 on twelve saved panels of Amazon.ca and Amazon.com.
+//   → [{ price, currency, delivery, seller, ships_from, condition, featured }], or null when the text is not
+//     that panel (a bot page, "Page Not Found").
+export function readAmazonOffers(html, url) {
+  html = String(html ?? '');
+  if (/validateCaptcha|Enter the characters you see below/i.test(html)) return null;
+  if (!/id="aod-pinned-offer"|id="aod-offer"|id="aod-offer-list"/.test(html)) return null;
+  const host = String(url ?? '').match(/^https?:\/\/([^/?#]+)/i)?.[1] ?? '';
+  const market = /(?:^|\.)amazon\.ca$/i.test(host) ? 'ca' : /(?:^|\.)amazon\.com$/i.test(host) ? 'us' : null;
+  const starts = [...html.matchAll(/<div[^>]*\bid="(aod-pinned-offer|aod-offer)"/g)].map((m) => ({ at: m.index, featured: m[1] === 'aod-pinned-offer' }));
+  const part = (b, id, max) => { const i = b.indexOf(`id="${id}"`); return i < 0 ? '' : b.slice(i, i + max); };
+  const offers = [];
+  starts.forEach((s, i) => {
+    const b = html.slice(s.at, starts[i + 1]?.at ?? s.at + 80000);
+    const priceAt = b.search(/id="aod-price-\d+"/);
+    const pay = priceAt < 0 ? null : (() => {
+      const seg = b.slice(priceAt, priceAt + 8000);
+      const at = seg.search(/class="a-price[^"]*\b(?:priceToPay|apex-pricetopay-value|apexPriceToPay)\b/);
+      return priceSpan(at >= 0 ? seg.slice(at, at + 800) : seg);
+    })();
+    if (!pay?.amount) return; // the empty featured slot of a lost Buy Box
+    const deliveryText = clean(b.match(/data-csa-c-delivery-price="([^"]*)"/)?.[1]);
+    const delivery = /\d/.test(deliveryText) ? firstAmount(deliveryText) : /free|gratis|gratuit/i.test(deliveryText) ? 0 : null;
+    const sold = part(b, 'aod-offer-soldBy', 2500);
+    const seller = clean(sold.match(/<a[^>]*class="a-size-small a-link-normal"[^>]*>([\s\S]*?)<\/a>/)?.[1])
+      || clean(sold.match(/<span class="a-size-small a-color-base">([\s\S]*?)<\/span>/)?.[1]) || null;
+    const shipsFrom = clean(part(b, 'aod-offer-shipsFrom', 1500).match(/<span class="a-size-small a-color-base">([\s\S]*?)<\/span>/)?.[1]) || null;
+    const condition = clean(part(b, 'aod-offer-heading', 600).match(/<span class="a-size-base a-text-bold">([\s\S]*?)<\/span>/)?.[1]) || null;
+    offers.push({
+      price: pay.amount,
+      currency: currencyOf(pay.text, null, market),
+      delivery,
+      seller: seller ? seller.slice(0, 80) : null,
+      ships_from: shipsFrom ? shipsFrom.slice(0, 80) : null,
+      condition: condition ? condition.slice(0, 40) : null,
+      featured: s.featured,
+    });
+  });
+  return offers.slice(0, 20);
 }
 
 export const readers = { amazon_ca: readAmazon, amazon_us: readAmazon };

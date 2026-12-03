@@ -440,7 +440,7 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
     if (hit && Date.now() - hit.at < READINGS_TTL_MS) return hit.promise;
     const query = () => db
       .from('where_to_buy_readings')
-      .select('sku, retailer, url, verdict, sku_check, page_model, page_note, price, currency, in_stock, read_at', { count: 'exact' })
+      .select('sku, retailer, url, verdict, sku_check, page_model, page_note, price, currency, in_stock, read_at, buy_box', { count: 'exact' })
       .in('retailer', readingsOfOneStore ? [retailer] : PAGE_RETAILERS)
       .order('retailer')
       .order('sku');
@@ -527,12 +527,20 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
       if (!prev || (r.read_at ?? '') > (prev.read_at ?? '')) bySku.set(r.sku, r);
     }
     const results = [];
-    const left = { noPrice: 0, soldOut: 0, soldOutNoStock: 0, otherProduct: 0, otherCurrency: 0, readBeforeChange: 0 };
+    const left = { noPrice: 0, soldOut: 0, soldOutNoStock: 0, otherProduct: 0, otherCurrency: 0, readBeforeChange: 0, buyBoxLost: 0 };
     // The same pages one by one, with what each one showed (the Excel's "Left out").
     const leftOut = [];
     const leave = (counter, reason, sku, r) => {
       left[counter] += 1;
       leftOut.push({ sku, reason, url: r.url ?? null, read_at: r.read_at ?? null, price: r.price ?? null, currency: r.currency ?? null, page_model: r.page_model ?? null, in_stock: r.in_stock ?? null, page_note: r.page_note ?? null });
+    };
+    // What a product is expected at on this store today: its promotion's
+    // price, else its regular one.
+    const expectedFor = (sku) => {
+      const base = baseBySku.get(sku) ?? null;
+      let promo = off.has(sku) ? undefined : promoBySku.get(sku); // switched off here: no promotion is sent
+      if (promo && categories && base != null && NLP_CATEGORIES.has(categories.get(sku)) && nlpDiscount(base, promo.price) < NLP_MIN_DISCOUNT) promo = undefined;
+      return { base, promo, expected: promo?.price ?? base };
     };
     let readFrom = null;
     let readTo = null;
@@ -541,6 +549,17 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
       if (r.verdict === 'broken' && r.sku_check !== 'other') { results.push({ sku, state: 'missing', url: r.url, read_at: r.read_at }); continue; }
       // 'listing' (the right listing on its default option): the price read is the default finish's.
       if (r.sku_check === 'other' || r.sku_check === 'variant' || r.sku_check === 'listing' || (r.sku_check === 'unknown' && r.page_model)) { leave('otherProduct', 'other_product', sku, r); continue; }
+      // Amazon: a page with no featured offer is a LOST BUY BOX (user,
+      // 2026-12-03), not a page "read without a price": counted apart, with
+      // the offers behind "See All Buying Options" and what the product is
+      // expected at. It is in no tile and no score, as a page without a
+      // price never was.
+      if (r.price == null && r.in_stock !== false && r.read_at && r.buy_box?.lost === true) {
+        leave('buyBoxLost', 'buy_box_lost', sku, r);
+        const { base, expected } = expectedFor(sku);
+        Object.assign(leftOut[leftOut.length - 1], { offers: r.buy_box.offers ?? null, expected: expected ?? null, map: base });
+        continue;
+      }
       if (r.price == null || !r.read_at) { leave(r.in_stock === false ? 'soldOut' : 'noPrice', r.in_stock === false ? 'sold_out' : 'no_price', sku, r); continue; }
       // Sold out there and none with us: nothing to sell, so its price is not judged.
       if (r.in_stock === false && stock.has(sku) && stock.get(sku) <= 0) { leave('soldOutNoStock', 'sold_out_no_stock', sku, r); continue; }
@@ -548,10 +567,7 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
       if (changedOn.has(sku) && etDay(r.read_at) < changedOn.get(sku)) { leave('readBeforeChange', 'read_before_change', sku, r); continue; }
       if (!readFrom || r.read_at < readFrom) readFrom = r.read_at;
       if (!readTo || r.read_at > readTo) readTo = r.read_at;
-      const base = baseBySku.get(sku) ?? null;
-      let promo = off.has(sku) ? undefined : promoBySku.get(sku); // switched off here: no promotion is sent
-      if (promo && categories && base != null && NLP_CATEGORIES.has(categories.get(sku)) && nlpDiscount(base, promo.price) < NLP_MIN_DISCOUNT) promo = undefined;
-      const expected = promo?.price ?? base;
+      const { base, promo, expected } = expectedFor(sku);
       results.push({
         sku,
         state: 'live',

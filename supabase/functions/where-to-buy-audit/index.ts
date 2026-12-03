@@ -107,12 +107,17 @@
 // since 2026-11-26 any store's page that is down while we have no stock of the
 // product in that store's country is sold out as well (downWithoutStock).
 //
+// An Amazon page that shows no featured offer is a LOST BUY BOX (user,
+// 2026-12-03 — _shared/buyBox.js): the link stays OK and on the websites, its
+// row keeps `buy_box` = { lost, offers } — the offers behind "See All Buying
+// Options", read with one more request in the link's turn (`unlocked`).
+//
 // Auth: `x-cron-secret` (cron) or a signed-in user's JWT. Deployed with
 // --no-verify-jwt so the cron call (no JWT) reaches the handler.
 
 import { resolveWixSite, siteSells } from "../_shared/wixSites.ts";
 import { WTB_RETAILERS, wtbRetailer, cleanWtbUrl, linksToShow, isHiddenLink, withWhereToBuySection } from "../_shared/whereToBuy.js";
-import { readProductPage, menardsRead, lowesRecordRead, pimCatalog, skuCheck, SURE_READERS, ronaServiceUrl, withRonaService, ronaServiceFor, ronaInfoFor, ronaServiceRead, ronaServicePage } from "../_shared/pageProduct.js";
+import { readProductPage, menardsRead, lowesRecordRead, pimCatalog, skuCheck, SURE_READERS, ronaServiceUrl, withRonaService, ronaServiceFor, ronaInfoFor, ronaServiceRead, ronaServicePage, buyBoxOffersUrl, withBuyBoxOffers } from "../_shared/pageProduct.js";
 import { normSku } from "../_shared/pageReaders/common.js";
 import { PAGE_STORES, readingCounts, followsMonthlyPromo } from "../_shared/pageStores.js";
 import { priceOff } from "../_shared/priceTolerance.js";
@@ -356,8 +361,14 @@ interface Reading {
   // that shows them writes them.
   review_count?: number | null;
   rating?: number | null;
+  // Amazon: the page shows no featured offer — a lost Buy Box — with the
+  // offers behind "See All Buying Options" (_shared/buyBox.js). null = the
+  // page has its featured offer; kept when a copy of the page cannot tell.
+  buy_box?: BuyBox | null;
 }
-const NO_READING: Reading = { page_model: null, page_item_id: null, sku_check: null, page_note: null, price: null, was_price: null, currency: null, in_stock: null, read_at: null, page_options: null, review_count: null, rating: null };
+interface BuyBoxOffer { price: number; currency: string | null; delivery: number | null; seller: string | null; ships_from: string | null; condition: string | null }
+interface BuyBox { lost: true; offers: BuyBoxOffer[] | null }
+const NO_READING: Reading = { page_model: null, page_item_id: null, sku_check: null, page_note: null, price: null, was_price: null, currency: null, in_stock: null, read_at: null, page_options: null, review_count: null, rating: null, buy_box: null };
 interface Row extends Reading {
   site: string; sku: string; wix_product_id: string | null; section: string; market: string | null;
   retailer: string; label: string | null; url: string | null; host: string | null;
@@ -369,7 +380,7 @@ interface Row extends Reading {
 }
 // The checker's state on a link, carried over by URL when a scan rebuilds the rows.
 type LinkState = Pick<Row, "verdict" | "http_status" | "final_url" | "note" | "checked_at" | "next_check_at" | "checked_via" | "fail_count" | "signal_count" | "signal_at" | "job_id" | "job_at" | keyof Reading>;
-const STATE_COLUMNS = "url,verdict,http_status,final_url,note,checked_at,next_check_at,checked_via,fail_count,signal_count,signal_at,job_id,job_at,page_model,page_item_id,sku_check,page_note,price,was_price,currency,in_stock,read_at,page_options,review_count,rating";
+const STATE_COLUMNS = "url,verdict,http_status,final_url,note,checked_at,next_check_at,checked_via,fail_count,signal_count,signal_at,job_id,job_at,page_model,page_item_id,sku_check,page_note,price,was_price,currency,in_stock,read_at,page_options,review_count,rating,buy_box";
 type Base = { site: string; sku: string; wix_product_id: string | null; scanned_at: string };
 type Link = { retailer: string; url: string };
 interface PimLinks { skus: Set<string>; brands: Map<string, string>; links: Map<string, Link[]> }
@@ -941,6 +952,8 @@ interface PageRead {
   inStock: boolean | null; itemId: string | null; source: string | null; optionDefaulted: boolean; gone: boolean; note: string | null;
   subSku: string | null; reviewCount?: number | null; rating?: number | null; optionLinks: OptionLink[]; canonical: string | null; optionStale?: boolean; choiceCount?: number | null;
   movedFrom?: string | null;
+  // Amazon's Buy Box (pageProduct.js): lost / not lost / this copy cannot tell, and the offers behind it.
+  buyBoxLost?: boolean | null; buyBox?: BuyBox | null;
 }
 // `refused`: the service itself turned the request down (a bad address) — asking again changes nothing.
 // `fromService`: the reading is the store's item service's, not a page's (Rona, ronaByService).
@@ -1061,6 +1074,7 @@ type Lane = "a" | "b";
 const laneOf = (retailer: string): Lane => (LANE_B.has(retailer) ? "b" : "a");
 let twoChains = false; // set by each check of the chains (not by a read a person asked for)
 const bdBusy = (g: Lane) => (twoChains ? brightData.inFlight[g] : brightData.inFlight.a + brightData.inFlight.b) >= BD_MAX_IN_FLIGHT;
+const BUY_BOX_MS = 15000; // Amazon's offers panel answers in 1–3 s through the unlocker
 const RONA_SERVICE_MS = 25000; // Rona's item service answers in ~8 s through the unlocker
 const RATE_LIMIT_RE = /rate limit/i;
 // What the unlocker said about a page it did not deliver: its sentence with
@@ -1163,6 +1177,28 @@ async function unlocked(row: DueRow, code: number | null, body: string, said: st
         if (j2?.status_code === 200) out.page = withRonaService(out.page!, j2.body ?? "");
       } catch { /* no answer in time */ }
     }
+  }
+  // Amazon: a page without a featured offer is a LOST BUY BOX (user,
+  // 2026-12-03), and its offers are behind "See All Buying Options" — a
+  // panel of its own, asked for here, in the link's turn (one more request,
+  // about a second: ~150 such pages that day). Without time left, or without
+  // an answer, the link is still written as a lost Buy Box and its offers
+  // are read at its next turn.
+  // Now and then the panel comes back short, listing nothing (1 of 6 requests
+  // that day): it is asked for up to three times, while the reading still
+  // wants it.
+  const offersUrl = out.kind === "ok" && out.page ? buyBoxOffersUrl(out.page, row.url) : null;
+  for (let attempt = 0; offersUrl && attempt < 3 && buyBoxOffersUrl(out.page!, row.url) && Date.now() + BUY_BOX_MS + 3000 < deadline; attempt++) {
+    try {
+      const r3 = await fetch("https://api.brightdata.com/request", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${BRIGHTDATA_API_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ zone: BRIGHTDATA_ZONE, url: offersUrl, format: "json" }),
+        signal: AbortSignal.timeout(BUY_BOX_MS),
+      });
+      const j3 = r3.ok ? await r3.json() as { status_code?: number; body?: string } : null;
+      if (j3?.status_code === 200) out.page = withBuyBoxOffers(out.page!, j3.body ?? "", row.url);
+    } catch { /* no answer in time: the offers wait for the next turn */ }
   }
   return out;
 }
@@ -1977,6 +2013,8 @@ function readingFor(o: Judged, now: string): Partial<Reading> {
     page_model: o.check?.model ?? o.page.ids[0] ?? null, page_item_id: o.page.itemId, sku_check: o.check?.check ?? null, page_note: o.page.note,
     page_options: o.page.optionLinks?.length ? o.page.optionLinks : null,
     ...(o.page.reviewCount != null ? { review_count: o.page.reviewCount, rating: o.page.rating ?? null } : {}),
+    // Amazon's Buy Box: lost (with its offers when the panel was read), back, or — a copy that cannot tell — as it was.
+    ...(o.page.buyBoxLost === true ? { buy_box: { lost: true as const, offers: o.page.buyBox?.offers ?? null } } : o.page.buyBoxLost === false ? { buy_box: null } : {}),
   };
   if (o.priceBlind) return model; // the last price read stays as it was
   return { ...model, price: o.page.price, was_price: o.page.wasPrice, currency: o.page.currency, in_stock: o.page.inStock, read_at: now };

@@ -18,6 +18,7 @@
 import { alignmentSummary } from './alignmentSummary.js';
 import { alignTiles, priceSide, PRICE_SIDE_LABEL, regularPriceName } from './alignmentTiles.js';
 import { TOLERANCE_FROM, TOLERANCE_HIGH, TOLERANCE_LOW } from './priceTolerance.js';
+import { offersText } from './buyBox.js';
 
 export const NOT_TRACKED = 'Not tracked';
 
@@ -97,6 +98,7 @@ const REASONS = [
   { key: 'read_before_change', label: () => 'Read before the expected price changed', meaning: () => 'A promotion started or ended for the product after its page was last read, so that reading says nothing about today\'s expected price. Left out until the page is read again.' },
   { key: 'sold_out', label: () => 'Sold out, no price on the page', meaning: () => 'The store shows the product sold out, without a price.' },
   { key: 'sold_out_no_stock', label: () => 'Sold out on the store, none in our warehouse', meaning: (cfg) => `The store shows the product sold out and our own warehouse in ${countryOf(cfg)} has no units either: there is nothing to sell, so its price is not compared. A product sold out on the store while we have units still counts.` },
+  { key: 'buy_box_lost', label: () => 'Buy Box lost: no featured offer', meaning: () => 'Amazon shows no featured offer for the product: a shopper has to open "See All Buying Options". The offers behind that button are in "Offers Behind the Buy Box" (price, delivery, who sells it), next to the price the PIM expects. Its price is not compared.' },
   { key: 'no_price', label: () => 'Read without a price', meaning: () => 'The page showed no price when it was read, or it has not been read yet.' },
   { key: 'no_price_on_file', label: () => 'On the store, no price to compare', meaning: () => 'The product is listed on the store, and the store gives no price for it: Walmart Canada shows a price only through a promotion, so a product outside every promotion has nothing to compare.' },
 ];
@@ -127,6 +129,7 @@ const WIDTHS = {
   'MAP Blue': 11, 'MAP Orange': 11, 'MAP Purple': 11, MSRP: 11,
   'Our Stock': 11, 'Sold 30 d': 9, 'Sold 90 d': 9,
   Page: 46, 'SKU Confirmed': 11, 'In Stock on the Store': 12, 'Page Note': 38,
+  'Offers Behind the Buy Box': 70, 'Expected Price': 13,
   Reason: 42, 'Page Shows': 16, 'Price Read': 11, Currency: 9,
 };
 
@@ -222,10 +225,13 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
   const priceSheet = (name, rows) => ({ name, sections, rows, formats, widths, cellColor });
 
   // ---- left out ----
+  const hasBuyBox = (report.leftOut ?? []).some((e) => e.reason === 'buy_box_lost');
   const leftSections = [
     PRODUCT,
     { title: 'Left out of the comparison', color: '455A64', headers: ['Reason'] },
     ...(isPage ? [{ title: 'What the store page showed', color: '6A1B9A', headers: ['Page', 'Page Shows', 'Price Read', 'Currency', 'In Stock on the Store', 'Page Note'] }] : []),
+    // Amazon's lost Buy Boxes: the offers behind "See All Buying Options" and what the PIM expects.
+    ...(hasBuyBox ? [{ title: 'Buy Box lost', color: 'B26A00', headers: ['Offers Behind the Buy Box', 'Expected Price'] }] : []),
   ];
   const leftHeaders = leftSections.flatMap((s) => s.headers);
   const reasonLabel = Object.fromEntries(REASONS.map((r) => [r.key, r.label(cfg)]));
@@ -235,10 +241,11 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
     ...productCells(e.sku),
     reasonLabel[e.reason] ?? e.reason,
     ...(isPage ? [e.url ?? '', e.page_model ?? '', num(e.price), e.currency ?? '', yesNo(e.in_stock), e.page_note ?? ''] : []),
+    ...(hasBuyBox ? (e.reason === 'buy_box_lost' ? [offersText({ lost: true, offers: e.offers }, cfg.market === 'us' ? 'USD' : 'CAD'), num(e.expected)] : ['', '']) : []),
   ]);
   const leftSheet = {
     name: 'Left out', sections: leftSections, rows: leftRows,
-    formats: leftHeaders.map((h) => (h === 'Page' ? 'link' : h === 'Price Read' ? 'money' : null)),
+    formats: leftHeaders.map((h) => (h === 'Page' ? 'link' : h === 'Price Read' || h === 'Expected Price' ? 'money' : null)),
     widths: leftHeaders.map(widthOf),
   };
 

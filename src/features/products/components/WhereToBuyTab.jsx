@@ -8,6 +8,7 @@ import { LINK_STATUS as STATUS, isWrong, linkStatusKey, priceText } from '../lib
 import { leftText } from '../lib/readEstimate';
 import { PAGE_STORE_KEYS, readingCounts } from '@/features/pricing/lib/pageStores';
 import { linkReviews, reviewsText } from '@/features/dashboard/lib/whereToBuy';
+import { buyBoxLost, offersText } from '@/features/pricing/lib/buyBox';
 import { startTask } from '@/lib/taskProgress';
 
 // Product page → Where to Buy. The store links of the Stylish websites, owned
@@ -274,6 +275,10 @@ export default function WhereToBuyTab({ product }) {
                       const price = saved && check?.verdict !== 'broken' && readingCounts(check) ? priceText(check) : '';
                       // What shoppers say on the store: only when the page read is this product's.
                       const reviews = saved ? linkReviews(check) : null;
+                      // Amazon: the page shows no featured offer — a lost Buy Box (user,
+                      // 2026-12-03). The link is fine; the offers are behind "See All
+                      // Buying Options".
+                      const boxLost = Boolean(saved && statusKey === 'ok' && buyBoxLost(check));
                       // The reason, who checked it and what the page showed sit
                       // behind the status (hover / screen reader), so every row
                       // keeps one line.
@@ -290,6 +295,7 @@ export default function WhereToBuyTab({ product }) {
                         otherFinish ? `The link opens the right listing, but the store preselects ${check.page_model ?? 'another finish'} (its default option, with its own price); ${product.sku} is one click away. Shown on the websites — use the suggested link so it opens ${product.sku}'s own option.` : null,
                         check?.read_at && !isWrong(check) && check.page_model && check.sku_check === 'unknown' ? `The page shows model ${check.page_model} (not a PIM SKU) — check that it is ${product.sku}.` : null,
                         check?.page_note ? `On the page: ${check.page_note}.` : null,
+                        boxLost ? `Buy Box lost: ${r.label} shows no featured offer. Behind “See All Buying Options”: ${offersText(check.buy_box, check.currency ?? (r.market === 'us' ? 'USD' : 'CAD'))}.` : null,
                         price ? `Price on the page: ${price}${check.was_price != null ? ` (was ${check.currency === 'USD' ? '$' : 'C$'}${Number(check.was_price).toFixed(2)})` : ''}${check.in_stock === false ? ', sold out' : ''}${PAGE_STORE_KEYS.has(r.key) ? ' — Pricing → Price Alignment compares it with the MAP' : ''}` : null,
                         check?.verdict === 'broken' ? 'Not shown on the Stylish websites until it works again (fix the link or wait for the next check).' : null,
                       ].filter(Boolean).join('\n') : '';
@@ -354,6 +360,7 @@ export default function WhereToBuyTab({ product }) {
                                 {/* The price the page showed, under the status (its date and
                                     was-price are in the status' detail). */}
                                 {price && <span className={`mt-0.5 text-label-md tabular-nums ${check.in_stock === false ? 'text-on-surface-variant line-through' : 'text-on-surface-variant'}`} aria-hidden="true">{price}</span>}
+                                {boxLost && <span className="mt-0.5 text-label-md font-medium text-on-surface whitespace-nowrap" aria-hidden="true">Buy Box lost</span>}
                                 {detail && <span className="sr-only">. {detail}</span>}
                               </span>
                             ) : null}

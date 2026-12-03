@@ -25,6 +25,7 @@ export const NOT_COMPARED = [
   { key: 'readBeforeChange', text: (n) => `${n} to read again` },
   { key: 'soldOutNoStock', text: (n) => `${n} sold out, none in our warehouse` },
   { key: 'soldOut', text: (n) => `${n} sold out, no price shown` },
+  { key: 'buyBoxLost', text: (n) => `${n} without the Buy Box` },
   { key: 'noPrice', text: (n) => `${n} without a price` },
   { key: 'noPriceOnFile', text: (n) => `${n} with no price to compare` },
   { key: 'otherProduct', text: (n) => `${n} on another product or finish` },

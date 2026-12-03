@@ -41,7 +41,8 @@ import { jsonLdProducts, jsonLdOffer, jsonLdIds, meta, money, normSku, uniq, can
 import { readers as wayfair } from "./pageReaders/wayfair.js";
 import { readers as homeDepot } from "./pageReaders/homeDepot.js";
 import { readers as bestBuy } from "./pageReaders/bestBuy.js";
-import { readers as amazon } from "./pageReaders/amazon.js";
+import { readers as amazon, readAmazonOffers } from "./pageReaders/amazon.js";
+import { amazonOffersUrl, offerCondition } from "./buyBox.js";
 import { readers as lowesRona, ronaServiceUrl as ronaUrlOf, ronaService, ronaInfoUrl, ronaInfo } from "./pageReaders/lowesRona.js";
 import { readers as walmart } from "./pageReaders/walmart.js";
 import { readers as beyond } from "./pageReaders/beyond.js";
@@ -162,6 +163,10 @@ function clean(read) {
     // outside the store's own country — such a page hides the offers that do not ship there.
     deliverTo: read.deliverTo ? String(read.deliverTo).slice(0, 60) : null,
     foreignExit: typeof read.foreignExit === "boolean" ? read.foreignExit : null,
+    // Amazon: the page shows no featured offer — a lost Buy Box (true), has its featured offer (false), or this
+    // copy cannot tell (null); `buyBox` = the offers behind "See All Buying Options" once they were read.
+    buyBoxLost: typeof read.buyBoxLost === "boolean" ? read.buyBoxLost : null,
+    buyBox: read.buyBox ?? null,
     subSku: read.subSku ? String(read.subSku).slice(0, 40) : null,
     reviewCount: Number.isInteger(read.reviewCount) && read.reviewCount >= 0 ? read.reviewCount : null,
     // The average out of 5, only next to a count of at least one review.
@@ -205,6 +210,26 @@ export function readProductPage(html, retailer, url) {
   } catch {
     return null; // a page the reader does not understand reads as nothing
   }
+}
+
+// ---------------------------------------------------------------- amazon's buy box
+// An Amazon page that lost its Buy Box says so and no more: the offers are
+// behind "See All Buying Options", a panel of its own that the check asks for
+// in the link's turn (buyBox.js, pageReaders/amazon.js readAmazonOffers).
+/** The address of the offers panel to ask for a reading that lost its Buy Box; else null. */
+export function buyBoxOffersUrl(read, url) {
+  return read && read.buyBoxLost === true && !read.buyBox ? amazonOffersUrl(url, read.itemId) : null;
+}
+/** The reading with the offers the panel lists; unchanged when the text is not that panel. */
+export function withBuyBoxOffers(read, body, url) {
+  const offers = readAmazonOffers(body, url);
+  // No panel this time, or a short copy of it that lists nothing (1 of 6 requests on 2026-12-03: a page that
+  // shows "See All Buying Options" has at least one offer behind it): the Buy Box is lost, its offers not read.
+  if (!offers?.length) return read;
+  // A featured offer in the panel while the page showed none: the two copies disagree (another visitor's
+  // place, or the Buy Box came back in between), so this reading says nothing about the Buy Box.
+  if (offers.some((o) => o.featured)) return { ...read, buyBoxLost: null };
+  return { ...read, buyBox: { lost: true, offers: offers.map((o) => ({ price: o.price, currency: o.currency, delivery: o.delivery, seller: o.seller, ships_from: o.ships_from, condition: offerCondition(o.condition) })) } };
 }
 
 // ---------------------------------------------------------------- rona's price
