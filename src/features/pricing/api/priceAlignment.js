@@ -1,5 +1,5 @@
 import { supabase } from '@/lib/supabase';
-import { etToday, promoWindow } from '../lib/promoCalendar';
+import { buildBestBuyUpdate } from '../lib/bestBuyFix';
 import { dropShared, latestReport, dropPageReadings } from './expectedPrices';
 import { alignTargets } from '../../../../supabase/functions/_shared/priceAlignmentReport.js';
 import { logActivity } from '@/features/activity/api/activityLog';
@@ -152,29 +152,6 @@ export async function rereadStorePages(target, skus, { task = null } = {}) {
     metadata: { store: cfg.key, asked: list.length, read: out.read, waiting: out.waiting, broken: out.broken, unanswered: out.unanswered, skus: list.slice(0, 200) },
   });
   return out;
-}
-
-/**
- * One analysis problem → one OF24 price update. A promo fix keeps the offer
- * at its regular MAP and adds the promo as a scheduled discount for exactly
- * the promo month; a plain misalignment just corrects the price.
- */
-function buildBestBuyUpdate(p) {
-  if (p.source === 'promo' && p.promo_period) {
-    // The discount covers the CANADA window (first Thursday → day before the
-    // next first Thursday). Mirakl drops a discount whose start date is not
-    // in the future, so a window that already began is scheduled from
-    // tomorrow.
-    const w = p.promo_window ?? promoWindow({ period: p.promo_period }, 'ca');
-    return {
-      sku: p.sku,
-      ...(p.map != null ? { price: p.map } : {}),
-      discount_price: p.expected,
-      discount_start_date: w.start > etToday() ? w.start : etToday(1),
-      discount_end_date: w.end,
-    };
-  }
-  return { sku: p.sku, price: p.expected };
 }
 
 /**

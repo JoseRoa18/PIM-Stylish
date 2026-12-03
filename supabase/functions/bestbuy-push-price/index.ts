@@ -27,6 +27,9 @@
 // this instance): fields missing from a line are BLANKED. On 2026-08-28 a
 // price-only push zeroed the stock of 127 live offers. Every line is therefore
 // merged with the live offer (quantity, price, discount) before submission.
+// The price carried is the offer's OWN one (`discount.origin_price` while it
+// holds a discount, see ownPrice): Mirakl's `price` is the discounted one
+// while a discount runs.
 //
 // Mirakl's OF24 import is asynchronous: the POST returns an import id and the
 // lines process server-side. This function polls the import status for up to
@@ -66,6 +69,19 @@ interface PriceUpdate {
 }
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * The offer's OWN price. While a discount runs, Mirakl's `price` is the
+ * discounted one and the offer's price is `discount.origin_price`. A line
+ * that names no price carries this one: carrying `price` as read, a discount
+ * taken off while it ran left the offer at the promotion's price as its
+ * regular one, and a discount carried along came back "must be lower than
+ * price" (found 2026-12-03; bestbuy-inventory had the second, 2026-11-10).
+ */
+function ownPrice(o: { price?: number | null; discount?: { origin_price?: number | null } | null }): number | null {
+  const own = Number(o.discount?.origin_price);
+  return Number.isFinite(own) && own > 0 ? own : (o.price ?? null);
+}
 
 function buildOfferLine(u: PriceUpdate): Record<string, unknown> | string {
   if (typeof u.sku !== "string" || !u.sku.trim()) return "missing sku";
@@ -153,7 +169,7 @@ Deno.serve(async (req) => {
       const data = await res.json();
       for (const o of data.offers ?? []) {
         if (wanted.has(o.shop_sku)) {
-          live.set(o.shop_sku, { price: o.price ?? null, quantity: o.quantity ?? 0, discount: o.discount ?? null });
+          live.set(o.shop_sku, { price: ownPrice(o), quantity: o.quantity ?? 0, discount: o.discount ?? null });
         }
       }
       offset += 100;
