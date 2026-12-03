@@ -67,7 +67,7 @@ import { nextSort, ariaSort, sortRows } from '@/features/pricing/lib/tableSort';
 import Dialog from '@/components/ui/Dialog';
 import Checkbox from '@/components/ui/Checkbox';
 import FileDropzone from '@/components/ui/FileDropzone';
-import { runPriceAlignment, loadLatestAlignment, pushExpectedPrice, fixAlignment, rereadStorePages, ALIGN_TARGETS, ALIGN_TARGET_KEYS } from '@/features/pricing/api/priceAlignment';
+import { runPriceAlignment, loadLatestAlignment, reloadAlignment, pushExpectedPrice, fixAlignment, rereadStorePages, ALIGN_TARGETS, ALIGN_TARGET_KEYS } from '@/features/pricing/api/priceAlignment';
 import { DEFAULT_WIX_SITE } from '@/features/syndication/lib/wixSites';
 import { expirePromoFiles, savedFileExpiry } from '@/features/pricing/api/promoTasks';
 import { PROMO_CHANNELS, promoTemplateFor, promoTemplatesFor, channelLevelFor, goesByFile } from '@/features/pricing/lib/promoChannels';
@@ -666,6 +666,12 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
   // of a product without a price in the PIM.
   const canReread = canEdit && cfg.kind === 'page';
   const rereadable = canReread ? (result?.problems.filter((p) => p.url && p.live != null && p.expected != null) ?? []) : [];
+  // A channel that takes some prices from its store pages (`pagePrices`:
+  // Walmart Canada, for a product outside every promotion) shows the page of
+  // such a row too, and an editor can have that one page read again. Its "Run
+  // fresh analysis" stays the pull of the channel.
+  const pageCol = cfg.kind === 'page' || Boolean(cfg.pagePrices);
+  const canRereadRow = canEdit && pageCol;
   async function reread(list) {
     const one = list.length === 1 ? list[0] : null;
     setRereading(one ? one.sku : 'all');
@@ -675,7 +681,8 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
     });
     try {
       const r = await rereadStorePages(site, list.map((p) => p.sku), { task: task.part(0, 0.9) });
-      const fresh = await runPriceAlignment(site, { task: task.part(0.9, 1) });
+      // Only the pages changed: a channel with a connection of its own is not pulled again.
+      const fresh = cfg.kind === 'page' ? await runPriceAlignment(site, { task: task.part(0.9, 1) }) : await reloadAlignment(site, { task: task.part(0.9, 1) });
       setResult(fresh);
       setOverview((prev) => (prev ? { ...prev, [site]: fresh } : prev));
       const still = new Set((fresh?.problems ?? []).map((p) => p.sku));
@@ -737,7 +744,7 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
   const sideCounts = { all: result?.problems.length ?? 0, above: 0, below: 0, none: 0 };
   for (const p of result?.problems ?? []) sideCounts[priceSide(p)] += 1;
   const shownProblems = side === 'all' ? (result?.problems ?? []) : (result?.problems ?? []).filter((p) => priceSide(p) === side);
-  const problemCols = 6 + (cfg.kind === 'page' ? 1 : 0) + (canEdit && cfg.canFix ? 1 : 0);
+  const problemCols = 6 + (pageCol ? 1 : 0) + (canEdit && cfg.canFix ? 1 : 0);
 
   // After a push the channel needs time before the analysis can see it:
   //  - Wix: the query index lags writes by ~15-30s → wait, then re-check.
@@ -967,10 +974,15 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                   // Never when or how the pages are read (user, 2026-11-24: "son reglas internas del sistema").
                 ].filter(Boolean).join(' · ')
               : [
-                  `${result.total + (result.noPriceOnFile ?? 0)} products on the store`,
-                  result.noPriceOnFile ? `${result.total} compared` : null,
+                  `${alignmentSummary(result).products} products on the store`,
+                  alignmentSummary(result).notCompared ? `${result.total} compared` : null,
+                  // Walmart Canada's connection gives a price only through a
+                  // promotion: the others are compared at the price their own
+                  // page there shows.
+                  result.pagePriced ? `${result.pagePriced} of them at the price their page on the store shows (not in a promotion)` : null,
                   'expected prices as the PIM has them now',
-                  // Walmart Canada shows a price only through a promotion.
+                  result.readBeforeChange ? `${result.readBeforeChange} read before the expected price changed (a promotion started or ended), left out until read again` : null,
+                  result.soldOutNoStock ? `${result.soldOutNoStock} sold out on the store with none in our warehouse, left out` : null,
                   result.noPriceOnFile ? `${result.noPriceOnFile} with no price to compare, left out` : null,
                   result.notOnStore ? `${result.notOnStore} not on the store, left out` : null,
                 ].filter(Boolean).join(' · ')}
@@ -1041,7 +1053,7 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                       <th className="sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant text-left px-4 py-2.5 font-medium">Source</th>
                       <th className="sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant text-right px-4 py-2.5 font-medium">Δ</th>
                       <th className="sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant pl-0 pr-4 py-2.5"><span className="sr-only">Above or below the expected price</span></th>
-                      {cfg.kind === 'page' && <th className="sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant text-left px-4 py-2.5 font-medium">Page</th>}
+                      {pageCol && <th className="sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant text-left px-4 py-2.5 font-medium">Page</th>}
                       {canEdit && cfg.canFix && <th className="sticky top-0 z-10 bg-surface-container-low border-b border-outline-variant px-4 py-2.5"><span className="sr-only">Actions</span></th>}
                     </tr>
                   </thead>
@@ -1088,7 +1100,7 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                             </span>
                           )}
                         </td>
-                        {cfg.kind === 'page' && (
+                        {pageCol && (
                           <td className="px-4 py-2 whitespace-nowrap">
                             {p.url ? (
                               <a href={p.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary underline underline-offset-2">
@@ -1098,7 +1110,7 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                               </a>
                             ) : '—'}
                             {/* Read again: this page, now (editors). */}
-                            {canReread && p.url && p.live != null && p.expected != null && (
+                            {canRereadRow && p.url && p.live != null && p.expected != null && (
                               <button
                                 type="button"
                                 onClick={() => reread([p])}

@@ -2482,6 +2482,27 @@ async function promoReread(opts: { asOf?: string; dryRun?: boolean } = {}) {
       }
     }
   }
+  // A channel that takes the price of a product outside every promotion from
+  // its own page on the store (`pagePrices`: Walmart Canada — its connection
+  // gives a price only through a promotion): the pages its report is waiting
+  // for — read before a promotion or a deal last changed the product's
+  // expected price — are read again every morning too, so such a product is
+  // compared that day and not at its link's next pass (user, 2026-12-03:
+  // "deberían compararse todos"). The report itself names them, so a monthly
+  // promotion and a deal that ended are one rule. It is always today's report,
+  // whatever `asOf` says; if it cannot be read, the rest still goes.
+  const waiting: Record<string, number> = {};
+  try {
+    for (const [retailer, skus] of await pagesWaiting()) {
+      if (!skus.length) continue;
+      waiting[retailer] = skus.length;
+      changes.push(`${retailer}: ${skus.length} products outside a promotion wait for a new reading of their page`);
+      if (!due.has(retailer)) due.set(retailer, new Set());
+      for (const sku of skus) due.get(retailer)!.add(sku);
+    }
+  } catch (e) {
+    console.warn("[where-to-buy] promotion day: the pages waiting for a new reading could not be listed:", (e as Error).message);
+  }
   const recent = new Date(Date.now() - 6 * 3600e3).toISOString();
   const stores: Record<string, { products: number; rows: number }> = {};
   for (const [retailer, skus] of due) {
@@ -2495,7 +2516,7 @@ async function promoReread(opts: { asOf?: string; dryRun?: boolean } = {}) {
     stores[retailer] = { products: skus.size, rows };
   }
   if (changes.length && !opts.dryRun) console.log(`[where-to-buy] promotion day ${today}: ${changes.join("; ")}`);
-  return { day: today, dryRun: Boolean(opts.dryRun), changes, stores, rows: Object.values(stores).reduce((a, s) => a + s.rows, 0) };
+  return { day: today, dryRun: Boolean(opts.dryRun), changes, stores, waiting, rows: Object.values(stores).reduce((a, s) => a + s.rows, 0) };
 }
 
 // ---------------------------------------------------------------- flash deals and special events
@@ -2657,8 +2678,10 @@ const PROBLEM_FRESH_MS = 3 * 3600e3; // a page read since then is not read again
 const REREAD_MAX = 12;
 type AlignProblem = { sku: string; live: number | null; expected: number | null; url?: string | null };
 
-// The price problems of every store read from its pages: store → SKUs.
-async function priceProblems(): Promise<Map<string, string[]>> {
+// Price Alignment's own report (the Pricing page's code), read with the
+// service key; one set of reads for the targets of a call.
+type AlignTarget = { kind: string; pagePrices?: string };
+function alignmentReports() {
   const db = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
   const shared = new Map<string, Promise<unknown>>();
   const sharedLoad = (key: string, loader: () => Promise<unknown>) => {
@@ -2666,11 +2689,35 @@ async function priceProblems(): Promise<Map<string, string[]>> {
     return shared.get(key)!;
   };
   const { latestReport } = createPriceAlignment({ db, sharedLoad });
+  return { latestReport, targets: alignTargets({}) as Record<string, AlignTarget> };
+}
+
+// The price problems of every store read from its pages: store → SKUs. A
+// channel that takes the price of some products from its pages (`pagePrices`:
+// Walmart Canada outside a promotion) gives the problems that came from a
+// page — the only ones that carry one.
+async function priceProblems(): Promise<Map<string, string[]>> {
+  const { latestReport, targets } = alignmentReports();
   const out = new Map<string, string[]>();
-  for (const [key, cfg] of Object.entries(alignTargets({}) as Record<string, { kind: string }>)) {
-    if (cfg.kind !== "page") continue;
+  for (const [key, cfg] of Object.entries(targets)) {
+    const retailer = cfg.kind === "page" ? key : cfg.pagePrices;
+    if (!retailer) continue;
     const report = await latestReport(cfg) as { problems: AlignProblem[] } | null;
-    out.set(key, (report?.problems ?? []).filter((p) => p.live != null && p.expected != null && p.url).map((p) => p.sku));
+    out.set(retailer, (report?.problems ?? []).filter((p) => p.live != null && p.expected != null && p.url).map((p) => p.sku));
+  }
+  return out;
+}
+
+// The pages a `pagePrices` channel's report is waiting for — read before the
+// product's expected price last changed, so left out of the comparison until
+// they are read again: store → SKUs (promoReread makes their links due).
+async function pagesWaiting(): Promise<Map<string, string[]>> {
+  const { latestReport, targets } = alignmentReports();
+  const out = new Map<string, string[]>();
+  for (const cfg of Object.values(targets)) {
+    if (!cfg.pagePrices) continue;
+    const report = await latestReport(cfg) as { leftOut?: Array<{ sku: string; reason: string }> } | null;
+    out.set(cfg.pagePrices, [...new Set((report?.leftOut ?? []).filter((e) => e.reason === "read_before_change").map((e) => e.sku))]);
   }
   return out;
 }

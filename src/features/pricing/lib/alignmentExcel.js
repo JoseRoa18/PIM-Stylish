@@ -100,7 +100,9 @@ const REASONS = [
   { key: 'sold_out_no_stock', label: () => 'Sold out on the store, none in our warehouse', meaning: (cfg) => `The store shows the product sold out and our own warehouse in ${countryOf(cfg)} has no units either: there is nothing to sell, so its price is not compared. A product sold out on the store while we have units still counts.` },
   { key: 'buy_box_lost', label: () => 'Buy Box lost: no featured offer', meaning: () => 'Amazon shows no featured offer for the product: a shopper has to open "See All Buying Options". The offers behind that button are in "Offers Behind the Buy Box" (price, delivery, who sells it), next to the price the PIM expects. Its price is not compared.' },
   { key: 'no_price', label: () => 'Read without a price', meaning: () => 'The page showed no price when it was read, or it has not been read yet.' },
-  { key: 'no_price_on_file', label: () => 'On the store, no price to compare', meaning: () => 'The product is listed on the store, and the store gives no price for it: Walmart Canada shows a price only through a promotion, so a product outside every promotion has nothing to compare.' },
+  { key: 'no_price_on_file', label: () => 'On the store, no price to compare', meaning: (cfg) => (cfg.pagePrices
+    ? 'The product is listed on the store and there is no price to compare. The store\'s connection gives a price only through a promotion; a product outside every promotion is compared at the price its own page on the store shows, and this one\'s page gave none to use: no link to its page in the PIM, a broken link, a page without a price, or a page that opens another product.'
+    : 'The product is listed on the store, and the store gives no price for it.') },
 ];
 
 const currencyOf = (cfg) => cfg.currency ?? (cfg.priceField.endsWith('usd') ? 'USD' : 'CAD');
@@ -150,7 +152,11 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
   const priceName = regularPriceName(cfg);
   const currency = currencyOf(cfg);
   const country = countryOf(cfg);
-  const isPage = cfg.kind === 'page';
+  // A store read from its pages — or a channel that takes some of its prices
+  // from them (`pagePrices`: Walmart Canada, for a product outside every
+  // promotion): the sheets carry what the page showed.
+  const fromPages = cfg.kind === 'page';
+  const isPage = fromPages || Boolean(cfg.pagePrices);
   const tiles = alignTiles(cfg);
   const statusLabel = { promo_ok: 'At promo price', promo_missing: 'Missing promo price', ...Object.fromEntries(tiles.map((t) => [t.key, t.label])) };
   const statusKey = new Map(Object.entries(statusLabel).map(([key, label]) => [label, key]));
@@ -255,7 +261,7 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
   const total = report.total ?? 0;
   const sides = { above: 0, below: 0, none: 0 };
   for (const p of report.problems ?? []) sides[priceSide(p)] += 1;
-  const when = isPage ? "prices read on the store's pages" : `live prices pulled from ${cfg.short}`;
+  const when = fromPages ? "prices read on the store's pages" : `live prices pulled from ${cfg.short}`;
   const summary = {
     name: 'Summary',
     title: `Price Alignment — ${cfg.label}`,
@@ -348,7 +354,9 @@ export function alignmentSheets({ cfg, report, data, labels, date }) {
           ['Our Stock', `Our own units available in ${country} (Odoo); "${NOT_TRACKED}" = Odoo does not have the product.`],
           ['Sold 30 d / 90 d', `Units sold in ${country} over the last 30 and 90 days, every marketplace together (Odoo).`],
           ...(isPage ? [
-            ['Page', 'The store page the price was read on.'],
+            ['Page', fromPages
+              ? 'The store page the price was read on.'
+              : 'The store page the price was read on — only for a product outside every promotion: the store\'s connection gives no price for it, so its price is the one its page shows. Empty where the price came from the connection.'],
             ['SKU Confirmed', 'No = the page names no model the PIM can match to this SKU: the price is compared, but look at the page.'],
             ['In Stock on the Store', 'What the page said when it was read.'],
           ] : []),

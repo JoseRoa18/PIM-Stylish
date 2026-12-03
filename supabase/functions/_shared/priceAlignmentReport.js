@@ -51,9 +51,13 @@ export const alignTargets = (WIX_SITES) => ({
     market: 'us',
     promoChannel: 'walmart_us',
   },
-  // Walmart Canada exposes prices only while a promotion exists on the SKU
-  // (the promo read carries the regular price next to it), so the analysis
-  // covers promo compliance; SKUs without any price on file are left out.
+  // Walmart Canada's connection gives a price only while a promotion exists on
+  // the SKU (the promo read carries the regular price next to it). A product
+  // outside every promotion is still listed there and must be at its MAP
+  // (user, 2026-12-03: "deberían compararse todos … si uno de esos que no
+  // está en promoción igualmente su MAP está desalineado, debería salir
+  // aquí"): its price is the one its own Walmart.ca page showed when the Where
+  // to Buy check last read it — `pagePrices` names that store's links.
   walmart_ca: {
     key: 'walmart_ca',
     kind: 'walmart',
@@ -67,6 +71,7 @@ export const alignTargets = (WIX_SITES) => ({
     promoAware: true,
     market: 'ca',
     promoChannel: 'walmart_ca',
+    pagePrices: 'walmart_ca',
   },
   ...Object.fromEntries(PAGE_STORES.map((s) => [s.key, {
     ...s,
@@ -348,8 +353,37 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
     if (!data?.length) return null;
     const snapshot = data[0];
     task?.progress(0.4, 'Reading the expected prices…');
-    const [{ baseBySku, promoBySku }, off] = await Promise.all([loadExpectedPrices(cfg), switchedOff(cfg)]);
+    // `pagePrices` (Walmart Canada): the store's own pages give the price of a
+    // product the connection has none for — with what tells whether that
+    // reading can be compared today (the days a promotion changed its expected
+    // price, our own stock).
+    const [{ baseBySku, promoBySku }, off, pages, changedOn, stock] = await Promise.all([
+      loadExpectedPrices(cfg),
+      switchedOff(cfg),
+      cfg.pagePrices ? storePagePrices(cfg.pagePrices) : null,
+      cfg.pagePrices ? loadPriceChangeDays(cfg) : null,
+      cfg.pagePrices ? warehouseStock(cfg.market) : null,
+    ]);
     task?.progress(0.9, 'Comparing the prices…');
+    const currency = cfg.market === 'us' ? 'USD' : 'CAD';
+    /**
+     * The price a product's own page on the store showed, for a product the
+     * connection gives no price for → { page } to compare, or { reason } why
+     * not — by the rules of a store read from its pages (loadPageAlignment):
+     * never a broken link, a page on another product or option, a page without
+     * a price or in another currency (nothing to compare: `no_price_on_file`);
+     * left out by name a page sold out with none in our warehouse either, and
+     * one read before a promotion last changed the product's expected price.
+     */
+    const pagePrice = (sku) => {
+      const r = pages?.get(sku);
+      if (!r || r.verdict === 'broken' || r.price == null || !r.read_at) return { reason: 'no_price_on_file' };
+      if (r.sku_check === 'other' || r.sku_check === 'variant' || r.sku_check === 'listing' || (r.sku_check === 'unknown' && r.page_model)) return { reason: 'no_price_on_file' };
+      if (r.currency && r.currency !== currency) return { reason: 'no_price_on_file' };
+      if (r.in_stock === false && stock.has(sku) && stock.get(sku) <= 0) return { reason: 'sold_out_no_stock', counter: 'soldOutNoStock', page: r };
+      if (changedOn.has(sku) && etDay(r.read_at) < changedOn.get(sku)) return { reason: 'read_before_change', counter: 'readBeforeChange', page: r };
+      return { page: r };
+    };
 
     // Mirakl keeps the promo as a discount next to the regular price: the live
     // selling price is the discount while its window is open, and a discount
@@ -387,39 +421,92 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
     };
 
     const results = [];
-    // Listed on the channel with no price on file: nothing to compare, but
-    // they ARE on the channel — counted (`noPriceOnFile`) and listed, so a
-    // screen can say how many products the channel holds and not only how
-    // many were compared (user, 2026-12-03: Walmart Canada read "157/157"
-    // with 290 products listed there).
-    const noPriceOnFile = [];
+    // Listed on the channel and not compared, each with its reason — they ARE
+    // on the channel, so a screen can say how many products the channel holds
+    // and not only how many were compared (user, 2026-12-03: Walmart Canada
+    // read "157/157" with 290 products listed there). `no_price_on_file`: the
+    // connection gives no price and the product's page gave none to use.
+    const leftOut = [];
+    const left = { noPriceOnFile: 0, soldOutNoStock: 0, readBeforeChange: 0 };
+    let pagePriced = 0; // compared at the price their own page on the store showed
     for (const o of snapshot.results ?? []) {
       if (!baseBySku.has(o.sku)) continue; // channel SKU not in the PIM
       const base = baseBySku.get(o.sku) ?? null;
       const promo = off.has(o.sku) ? undefined : promoBySku.get(o.sku); // switched off here: no promotion is sent
-      // No price on file: Walmart CA shows prices only through a promo. A SKU
-      // that should be on promo and was read with none is a missing promo;
-      // any other has no price to compare and stays out.
-      const noPromo = o.price == null && o.discount_price == null;
-      if (noPromo && !(promo && o.promo_checked_at)) { noPriceOnFile.push({ sku: o.sku, reason: 'no_price_on_file' }); continue; }
       const expected = promo?.price ?? base;
-      const price = noPromo ? null : livePrice(o, promo);
-      results.push({
+      const row = {
         sku: o.sku,
         state: 'live',
-        price,
         expected: expected ?? null,
         expected_source: promo != null ? 'promo' : 'map',
         map: base,
         promo_period: promo?.period ?? null,
         promo_kind: promo?.kind ?? null,
         promo_window: promo ? { start: promo.windowStart, end: promo.windowEnd } : null,
-        no_promo: noPromo,
-        price_diff: noPromo || priceOff(price, expected),
-      });
+      };
+      // No price on file: Walmart CA's connection shows prices only through a
+      // promo. A SKU that should be on promo and was read with none is a
+      // missing promo. Any other is still on the store and must be at its
+      // expected price: it is compared at the price its own page there showed
+      // (`pagePrices`), and left out only when that page gives none to use.
+      const noPromo = o.price == null && o.discount_price == null;
+      if (noPromo && !(promo && o.promo_checked_at)) {
+        const { page, reason, counter } = cfg.pagePrices ? pagePrice(o.sku) : { reason: 'no_price_on_file' };
+        if (reason) {
+          left[counter ?? 'noPriceOnFile'] += 1;
+          leftOut.push({ sku: o.sku, reason, ...(page ? { url: page.url ?? null, read_at: page.read_at ?? null, price: page.price ?? null, currency: page.currency ?? null, page_model: page.page_model ?? null, in_stock: page.in_stock ?? null, page_note: page.page_note ?? null } : {}) });
+          continue;
+        }
+        pagePriced += 1;
+        results.push({
+          ...row,
+          price: page.price,
+          no_promo: false,
+          price_diff: priceOff(page.price, expected),
+          url: page.url,
+          read_at: page.read_at,
+          sku_check: page.sku_check,
+          in_stock: page.in_stock,
+          page_note: page.page_note,
+        });
+        continue;
+      }
+      const price = noPromo ? null : livePrice(o, promo);
+      results.push({ ...row, price, no_promo: noPromo, price_diff: noPromo || priceOff(price, expected) });
     }
     const report = classifySnapshot({ run_at: snapshot.run_at, results });
-    return { ...report, leftOut: [...report.leftOut, ...noPriceOnFile], noPriceOnFile: noPriceOnFile.length };
+    return {
+      ...report,
+      leftOut: [...report.leftOut, ...leftOut],
+      noPriceOnFile: left.noPriceOnFile,
+      ...(cfg.pagePrices ? { pagePriced, soldOutNoStock: left.soldOutNoStock, readBeforeChange: left.readBeforeChange } : {}),
+    };
+  }
+
+  // One store's last page readings, newest per product — the price of a
+  // product the channel's own connection has none for (`pagePrices`: Walmart
+  // Canada outside a promotion). The view gives a row per store and product;
+  // shared between the callers of one view. A read that fails leaves the list
+  // empty: the report still comes out, as it was before these prices.
+  function storePagePrices(retailer) {
+    return sharedLoad(`page-prices:${retailer}`, async () => {
+      const bySku = new Map();
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await db
+          .from('where_to_buy_readings')
+          .select('sku, url, verdict, sku_check, page_model, page_note, price, currency, in_stock, read_at')
+          .eq('retailer', retailer)
+          .order('sku')
+          .range(from, from + 999);
+        if (error) return new Map();
+        for (const r of data ?? []) {
+          const prev = bySku.get(r.sku);
+          if (!prev || (r.read_at ?? '') > (prev.read_at ?? '')) bySku.set(r.sku, r);
+        }
+        if ((data ?? []).length < 1000) break;
+      }
+      return bySku;
+    });
   }
 
   // Every store link's last reading, read ONCE for all the page targets of a

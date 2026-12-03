@@ -79,7 +79,23 @@ export async function runPriceAlignment(target = DEFAULT_WIX_SITE, { task = null
   else await refreshWixCatalog(target);
   task?.progress(0.7);
   dropShared(`snapshot:${cfg.channel}`); // the pull just wrote a new one
+  dropPagePrices(cfg);
   return loadLatestAlignment(target, { task: task?.part(0.7, 1) });
+}
+
+// A channel whose products outside a promotion are compared at the price their
+// own page on the store showed (`pagePrices`: Walmart Canada): that read is
+// shared for a few seconds — dropped so the next report reads it fresh.
+const dropPagePrices = (cfg) => { if (cfg?.pagePrices) dropShared(`page-prices:${cfg.pagePrices}`); };
+
+/**
+ * The report again without pulling the channel: after "Read again" on a
+ * product whose price comes from its store page (Walmart Canada outside a
+ * promotion), only that page changed.
+ */
+export function reloadAlignment(target = DEFAULT_WIX_SITE, { task = null } = {}) {
+  dropPagePrices(ALIGN_TARGETS[target]);
+  return loadLatestAlignment(target, { task });
 }
 
 // "Read again" asks the Where to Buy check for a few products a call (each
@@ -90,10 +106,12 @@ const REREAD_CALLS = 4;
 /**
  * "Read again" (user, 2026-11-16: a store had changed a price hours after its
  * page was read — C233 on Wayfair.ca — and the list still showed the old one).
- * Opens NOW the pages of these products on a store read from its pages
- * (where-to-buy-audit, mode "reread": admins and editors) and keeps what each
- * one shows, so the report read after it compares today's price. Each page is
- * a paid request: only what a person asks for goes through here.
+ * Opens NOW the pages of these products on a store read from its pages — or on
+ * a channel that takes some prices from its pages (`pagePrices`: Walmart
+ * Canada outside a promotion) — (where-to-buy-audit, mode "reread": admins and
+ * editors) and keeps what each one shows, so the report read after it compares
+ * today's price. Each page is a paid request: only what a person asks for goes
+ * through here.
  * `task` (optional taskProgress reporter) counts the products asked.
  * → { asked, bySku: { [sku]: { state, price, note } }, read, waiting, broken, unanswered }
  *   state: 'read' (the page was opened), 'waiting' (Menards answers
@@ -102,7 +120,9 @@ const REREAD_CALLS = 4;
  */
 export async function rereadStorePages(target, skus, { task = null } = {}) {
   const cfg = ALIGN_TARGETS[target];
-  if (cfg?.kind !== 'page') throw new Error('Only a store read from its pages can be read again');
+  // The Where to Buy store whose links are opened.
+  const retailer = cfg?.kind === 'page' ? cfg.retailer : cfg?.pagePrices;
+  if (!retailer) throw new Error('Only a store read from its pages can be read again');
   const list = [...new Set(skus)];
   const parts = [];
   for (let i = 0; i < list.length; i += REREAD_PER_CALL) parts.push(list.slice(i, i + REREAD_PER_CALL));
@@ -118,7 +138,7 @@ export async function rereadStorePages(target, skus, { task = null } = {}) {
     while (next < parts.length && !refused) {
       const part = parts[next++];
       try {
-        const { data, error } = await supabase.functions.invoke('where-to-buy-audit', { body: { mode: 'reread', retailer: cfg.retailer, skus: part } });
+        const { data, error } = await supabase.functions.invoke('where-to-buy-audit', { body: { mode: 'reread', retailer, skus: part } });
         if (error) {
           // The function's own words (a role that may not ask, a wrong store).
           const said = await error.context?.json?.().catch(() => null);
@@ -140,6 +160,7 @@ export async function rereadStorePages(target, skus, { task = null } = {}) {
   };
   await Promise.all(Array.from({ length: Math.min(REREAD_CALLS, parts.length) }, lane));
   dropPageReadings(); // what was just read is read fresh
+  dropPagePrices(cfg);
   if (refused) throw refused;
   const count = (state) => list.filter((sku) => bySku[sku].state === state).length;
   const out = { asked: list.length, bySku, read: count('read'), waiting: count('waiting'), broken: count('broken'), unanswered: count('unanswered') };
