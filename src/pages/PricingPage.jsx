@@ -67,7 +67,7 @@ import { nextSort, ariaSort, sortRows } from '@/features/pricing/lib/tableSort';
 import Dialog from '@/components/ui/Dialog';
 import Checkbox from '@/components/ui/Checkbox';
 import FileDropzone from '@/components/ui/FileDropzone';
-import { runPriceAlignment, loadLatestAlignment, reloadAlignment, pushExpectedPrice, fixAlignment, rereadStorePages, ALIGN_TARGETS, ALIGN_TARGET_KEYS } from '@/features/pricing/api/priceAlignment';
+import { runPriceAlignment, loadLatestAlignment, reloadAlignment, pushExpectedPrice, fixAlignment, rereadStorePages, rereadProblems, ALIGN_TARGETS, ALIGN_TARGET_KEYS } from '@/features/pricing/api/priceAlignment';
 import { DEFAULT_WIX_SITE } from '@/features/syndication/lib/wixSites';
 import { expirePromoFiles, savedFileExpiry } from '@/features/pricing/api/promoTasks';
 import { PROMO_CHANNELS, promoTemplateFor, promoTemplatesFor, channelLevelFor, goesByFile } from '@/features/pricing/lib/promoChannels';
@@ -658,35 +658,48 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
   const fixable = cfg.canFix ? (result?.problems.filter((p) => p.expected != null) ?? []) : [];
 
   // "Read again" (user, 2026-11-16: Wayfair had changed C233's price hours
-  // after its page was read, and the list still showed the old one). On a
-  // store read from its pages an editor has the page of one problem — or of
-  // every problem of the channel, with "Run fresh analysis" — opened now; the
-  // report is then read again, so a price the store put right leaves the list.
-  // Only the problems both prices of which are known: a read changes nothing
-  // of a product without a price in the PIM.
-  const canReread = canEdit && cfg.kind === 'page';
-  const rereadable = canReread ? (result?.problems.filter((p) => p.url && p.live != null && p.expected != null) ?? []) : [];
+  // after its page was read, and the list still showed the old one). An editor
+  // has one problem read again from its row — or every problem of the channel,
+  // with "Run fresh analysis" — and the report is then read again, so a price
+  // the store put right leaves the list.
+  // "Run fresh analysis" reads again the PROBLEMS and no other product (user,
+  // 2026-12-03: "que realmente sí vuelva a leer todos los productos, pero
+  // solamente los que están en problemas, no todos los que estén listados"),
+  // and keeps asking until each one has its answer: a store read from its
+  // pages has the page of each problem opened; Walmart Canada the page of the
+  // problems that came from one and its own read of the others. The channels
+  // that hand over every price in one answer (our stores, Best Buy, Walmart
+  // USA) are pulled, as before.
+  // Only the problems with a price in the PIM: a read changes nothing of the
+  // others.
   // A channel that takes some prices from its store pages (`pagePrices`:
   // Walmart Canada, for a product outside every promotion) shows the page of
-  // such a row too, and an editor can have that one page read again. Its "Run
-  // fresh analysis" stays the pull of the channel.
+  // such a row too.
   const pageCol = cfg.kind === 'page' || Boolean(cfg.pagePrices);
   const canRereadRow = canEdit && pageCol;
+  const canReread = canEdit && pageCol;
+  const rereadable = canReread
+    ? (result?.problems.filter((p) => p.expected != null && (cfg.kind !== 'page' || (p.url && p.live != null))) ?? [])
+    : [];
   async function reread(list) {
-    const one = list.length === 1 ? list[0] : null;
+    const one = list.length === 1 && list[0].url ? list[0] : null;
+    const things = (n) => (cfg.kind === 'page' ? (n === 1 ? 'page' : 'pages') : (n === 1 ? 'product' : 'products'));
     setRereading(one ? one.sku : 'all');
     setMsg(null);
     const task = startTask(one ? `Read ${one.sku} again — ${cfg.label}` : `Price Alignment — ${cfg.label}`, {
-      detail: one ? `Opening its page on ${cfg.short}…` : `Opening the ${list.length} pages with a problem…`,
+      detail: one ? `Opening its page on ${cfg.short}…` : cfg.kind === 'page' ? `Opening the ${list.length} pages with a problem…` : `Reading the ${list.length} ${things(list.length)} with a problem again…`,
     });
     try {
-      const r = await rereadStorePages(site, list.map((p) => p.sku), { task: task.part(0, 0.9) });
-      // Only the pages changed: a channel with a connection of its own is not pulled again.
+      const r = one
+        ? await rereadStorePages(site, [one.sku], { task: task.part(0, 0.9) })
+        : await rereadProblems(site, list, { task: task.part(0, 0.9) });
+      // Only what was read changed: a channel with a connection of its own is not pulled whole again.
       const fresh = cfg.kind === 'page' ? await runPriceAlignment(site, { task: task.part(0.9, 1) }) : await reloadAlignment(site, { task: task.part(0.9, 1) });
       setResult(fresh);
       setOverview((prev) => (prev ? { ...prev, [site]: fresh } : prev));
       const still = new Set((fresh?.problems ?? []).map((p) => p.sku));
-      const later = r.waiting ? `${cfg.label} answers in about 15 minutes — reload then.` : null;
+      // Still on its way after the wait: its answer is kept when it comes.
+      const slow = cfg.kind === 'page' ? 'press Reload in a few minutes' : 'the answer is read by itself within the half hour';
       let text;
       if (one) {
         const a = r.bySku[one.sku];
@@ -694,17 +707,19 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
           ? (still.has(one.sku)
             ? `${one.sku}: ${cfg.short} still shows ${a.price != null ? money(a.price) : 'that price'}.`
             : `${one.sku}: ${cfg.short} shows ${a.price != null ? `${money(a.price)} now` : 'another price now'} — no longer a problem.`)
-          : a.state === 'waiting' ? `${one.sku}: ${later}`
+          : a.state === 'waiting' ? `${one.sku}: ${cfg.short} is taking longer than usual — ${slow}.`
           : a.state === 'broken' ? `${one.sku}: its ${cfg.short} link no longer opens the product, so it left the comparison.`
+          : a.state === 'sign' ? `${one.sku}: the ${cfg.short} page opened without the product — its link keeps its status.`
           : `${one.sku}: ${cfg.short} gave no answer — it is tried again by itself within minutes.`;
       } else {
-        const read = list.filter((p) => r.bySku[p.sku].state === 'read');
+        const read = list.filter((p) => r.bySku[p.sku]?.state === 'read');
         const cleared = read.filter((p) => !still.has(p.sku)).length;
         text = [
-          `${r.read} of ${r.asked} pages read again: ${cleared} no longer a problem, ${read.length - cleared} still off.`,
-          later,
-          r.broken ? `${r.broken} link${r.broken === 1 ? '' : 's'} no longer open the product.` : null,
-          r.unanswered ? `${r.unanswered} without an answer — tried again by themselves within minutes.` : null,
+          `${r.read} of ${r.asked} ${things(r.asked)} read again: ${cleared} no longer a problem, ${read.length - cleared} still off.`,
+          r.waiting ? `${r.waiting} still on ${r.waiting === 1 ? 'its' : 'their'} way — ${slow}.` : null,
+          r.broken ? `${r.broken === 1 ? '1 link no longer opens' : `${r.broken} links no longer open`} the product.` : null,
+          r.sign ? `${r.sign} opened a page without the product.` : null,
+          r.unanswered ? `${r.unanswered} without an answer — tried again by ${r.unanswered === 1 ? 'itself' : 'themselves'} within minutes.` : null,
         ].filter(Boolean).join(' ');
       }
       setMsg({ tone: 'success', text });
@@ -870,7 +885,7 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
           {/* A store read from its pages: "Reload" shows what the check has
               read since (nothing is opened), and an editor's "Run fresh
               analysis" opens the pages of its problems again. */}
-          {canReread ? (
+          {canReread && cfg.kind === 'page' ? (
             <>
               <button
                 type="button"
@@ -889,7 +904,7 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
                 disabled={running || rereading !== null || loading}
                 aria-busy={rereading === 'all'}
                 title={rereadable.length
-                  ? `Open again the ${cfg.short} page of ${rereadable.length === 1 ? 'the problem' : `each of the ${rereadable.length} problems`} below and compare what it shows now`
+                  ? `Open again the ${cfg.short} page of ${rereadable.length === 1 ? 'the problem' : `each of the ${rereadable.length} problems`} below — no other product — and compare what it shows now`
                   : 'No problem to read again: shows the latest prices the check has read'}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-primary text-on-primary text-label-md font-semibold hover:opacity-90 transition-opacity disabled:opacity-40"
               >
@@ -898,16 +913,21 @@ function PriceAlignmentCard({ canEdit, confirm, initialSite = null }) {
               </button>
             </>
           ) : (
+            // Every other channel has one button. Walmart Canada with problems:
+            // those products are read again, and no other (rereadable). A
+            // channel that hands over every price in one answer is pulled.
             <button
               type="button"
-              onClick={() => analyze()}
-              disabled={running}
-              aria-busy={running}
-              title={cfg.kind === 'page' ? 'Show the latest prices the check has read (nothing is opened again)' : undefined}
+              onClick={() => (rereadable.length ? reread(rereadable) : analyze())}
+              disabled={running || rereading !== null || (canReread && loading)}
+              aria-busy={running || rereading === 'all'}
+              title={cfg.kind === 'page' ? 'Show the latest prices the check has read (nothing is opened again)'
+                : rereadable.length ? `Read again on ${cfg.short} ${rereadable.length === 1 ? 'the problem' : `the ${rereadable.length} problems`} below — no other product — and compare what ${rereadable.length === 1 ? 'it shows' : 'each shows'} now`
+                  : undefined}
               className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-primary text-on-primary text-label-md font-semibold hover:opacity-90 transition-opacity disabled:opacity-40"
             >
-              {running ? <Loader2 className="w-4 h-4 animate-spin" /> : cfg.kind === 'page' ? <RefreshCw className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-              {running ? 'Analyzing…' : cfg.kind === 'page' ? 'Reload' : 'Run fresh analysis'}
+              {running || rereading === 'all' ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : cfg.kind === 'page' ? <RefreshCw className="w-4 h-4" aria-hidden="true" /> : <Play className="w-4 h-4" aria-hidden="true" />}
+              {rereading === 'all' ? 'Reading the problems…' : running ? 'Analyzing…' : cfg.kind === 'page' ? 'Reload' : 'Run fresh analysis'}
             </button>
           )}
         </div>

@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { buildBestBuyUpdate } from '../lib/bestBuyFix';
+import { readInRounds } from '../lib/rereadRounds';
 import { dropShared, latestReport, dropPageReadings } from './expectedPrices';
 import { alignTargets } from '../../../../supabase/functions/_shared/priceAlignmentReport.js';
 import { logActivity } from '@/features/activity/api/activityLog';
@@ -98,10 +99,38 @@ export function reloadAlignment(target = DEFAULT_WIX_SITE, { task = null } = {})
   return loadLatestAlignment(target, { task });
 }
 
-// "Read again" asks the Where to Buy check for a few products a call (each
-// page takes 10–60 s to open) and a few calls at a time.
-const REREAD_PER_CALL = 3;
-const REREAD_CALLS = 4;
+// What a read of store pages found, in the Activity Log's words.
+const readWords = (out) => `${out.read} read${out.waiting ? `, ${out.waiting} still answering` : ''}${out.broken ? `, ${out.broken} no longer on the store` : ''}${out.sign ? `, ${out.sign} opened without the product` : ''}${out.unanswered ? `, ${out.unanswered} without an answer` : ''}`;
+
+// The pages of these products on the store, asked of the Where to Buy check
+// until each has its answer (readInRounds). No Activity Log entry: the caller's.
+async function readPages(cfg, retailer, skus, task) {
+  const total = new Set(skus).size;
+  const pages = (n) => (n === 1 ? 'page' : 'pages');
+  task?.count(0, total, `Opening ${total === 1 ? 'the page' : `${total} pages`} on ${cfg.short}…`);
+  const askPart = async (part) => {
+    const { data, error } = await supabase.functions.invoke('where-to-buy-audit', { body: { mode: 'reread', retailer, skus: part } });
+    if (error) {
+      // The function's own words (a role that may not ask, a wrong store) stop
+      // everything; anything else is a call without an answer.
+      const said = await error.context?.json?.().catch(() => null);
+      if (said?.error) throw { refused: new Error(said.error) };
+      throw error;
+    }
+    if (data?.error) throw { refused: new Error(data.error) };
+    return data?.links ?? [];
+  };
+  try {
+    return await readInRounds(skus, askPart, {
+      onProgress: ({ done, total: all, pending, waiting }) => task?.count(done, all, waiting
+        ? `${done} of ${all} ${pages(all)} read on ${cfg.short} · waiting for ${pending} more…`
+        : `${done} of ${all} ${pages(all)} read on ${cfg.short}`),
+    });
+  } finally {
+    dropPageReadings(); // what was just read is read fresh
+    dropPagePrices(cfg);
+  }
+}
 
 /**
  * "Read again" (user, 2026-11-16: a store had changed a price hours after its
@@ -112,11 +141,16 @@ const REREAD_CALLS = 4;
  * editors) and keeps what each one shows, so the report read after it compares
  * today's price. Each page is a paid request: only what a person asks for goes
  * through here.
- * `task` (optional taskProgress reporter) counts the products asked.
- * → { asked, bySku: { [sku]: { state, price, note } }, read, waiting, broken, unanswered }
- *   state: 'read' (the page was opened), 'waiting' (Menards answers
- *   in a few minutes), 'broken' (the link no longer opens the product),
- *   'unanswered' (the store gave no answer: the check tries it again by itself).
+ * It keeps asking until each page has its answer (user, 2026-12-03: "que
+ * realmente sí vuelva a leer"; lib/rereadRounds.js): a page the store hands
+ * over late, or a call that ran out of time, is asked again every 20 seconds
+ * for 6 minutes at most, and a page with no answer gets two more tries.
+ * `task` (optional taskProgress reporter) counts the pages read.
+ * → { asked, bySku: { [sku]: { state, price, note } }, read, broken, sign, waiting, unanswered }
+ *   state: 'read' (the page was opened), 'broken' (the link no longer opens
+ *   the product), 'sign' (a page opened without the product: the link keeps
+ *   its status), 'waiting' (still on its way after the wait), 'unanswered'
+ *   (the store gave no answer: the check tries it again by itself).
  */
 export async function rereadStorePages(target, skus, { task = null } = {}) {
   const cfg = ALIGN_TARGETS[target];
@@ -124,53 +158,73 @@ export async function rereadStorePages(target, skus, { task = null } = {}) {
   const retailer = cfg?.kind === 'page' ? cfg.retailer : cfg?.pagePrices;
   if (!retailer) throw new Error('Only a store read from its pages can be read again');
   const list = [...new Set(skus)];
-  const parts = [];
-  for (let i = 0; i < list.length; i += REREAD_PER_CALL) parts.push(list.slice(i, i + REREAD_PER_CALL));
-  const bySku = Object.fromEntries(list.map((sku) => [sku, { state: 'unanswered', price: null, note: null }]));
-  // The best answer among a product's links to the store (its pages can carry two).
-  const RANK = { read: 3, waiting: 2, broken: 1, unanswered: 0 };
-  const stateOf = (l) => (l.kind === 'ok' ? 'read' : l.kind === 'submitted' || l.kind === 'waiting' ? 'waiting' : l.kind === 'broken' ? 'broken' : 'unanswered');
-  let refused = null;
-  let done = 0;
-  let next = 0;
-  task?.count(0, list.length, `Opening ${list.length === 1 ? 'the page' : `${list.length} pages`} on ${cfg.short}…`);
-  const lane = async () => {
-    while (next < parts.length && !refused) {
-      const part = parts[next++];
-      try {
-        const { data, error } = await supabase.functions.invoke('where-to-buy-audit', { body: { mode: 'reread', retailer, skus: part } });
-        if (error) {
-          // The function's own words (a role that may not ask, a wrong store).
-          const said = await error.context?.json?.().catch(() => null);
-          if (said?.error) { refused = new Error(said.error); break; }
-          throw error;
-        }
-        if (data?.error) { refused = new Error(data.error); break; }
-        for (const l of data?.links ?? []) {
-          const state = stateOf(l);
-          if (bySku[l.sku] && RANK[state] >= RANK[bySku[l.sku].state]) bySku[l.sku] = { state, price: l.page?.price ?? null, note: l.note ?? null };
-        }
-      } catch {
-        // No answer to this call (a timeout, the network): its pages stay
-        // "unanswered" — the check's own batches read them within minutes.
-      }
-      done += part.length;
-      task?.count(done, list.length, `${done} of ${list.length} ${list.length === 1 ? 'page' : 'pages'} on ${cfg.short}`);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(REREAD_CALLS, parts.length) }, lane));
-  dropPageReadings(); // what was just read is read fresh
-  dropPagePrices(cfg);
-  if (refused) throw refused;
-  const count = (state) => list.filter((sku) => bySku[sku].state === state).length;
-  const out = { asked: list.length, bySku, read: count('read'), waiting: count('waiting'), broken: count('broken'), unanswered: count('unanswered') };
+  const out = await readPages(cfg, retailer, list, task);
   logActivity({
     action: 'sync',
     entityType: 'channel',
     entityId: cfg.key,
     target: 'pim',
-    summary: `Price Alignment: ${list.length === 1 ? `the ${cfg.label} page of ${list[0]}` : `${list.length} ${cfg.label} pages`} read again (${out.read} read${out.waiting ? `, ${out.waiting} answering later` : ''}${out.broken ? `, ${out.broken} no longer on the store` : ''}${out.unanswered ? `, ${out.unanswered} without an answer` : ''})`,
-    metadata: { store: cfg.key, asked: list.length, read: out.read, waiting: out.waiting, broken: out.broken, unanswered: out.unanswered, skus: list.slice(0, 200) },
+    summary: `Price Alignment: ${list.length === 1 ? `the ${cfg.label} page of ${list[0]}` : `${list.length} ${cfg.label} pages`} read again (${readWords(out)})`,
+    metadata: { store: cfg.key, asked: list.length, read: out.read, waiting: out.waiting, broken: out.broken, sign: out.sign, unanswered: out.unanswered, rounds: out.rounds, skus: list.slice(0, 200) },
+  });
+  return out;
+}
+
+// Calls of the Walmart connection for the products asked by name: one call has
+// time for about forty promotions.
+const STORE_READ_CALLS = 3;
+
+/**
+ * "Run fresh analysis" (user, 2026-12-03: "que realmente sí vuelva a leer todos
+ * los productos, pero solamente los que están en problemas, no todos los que
+ * estén listados"): reads again from the store, now, the products listed as
+ * problems — and no other — so the report read after it shows what each one
+ * sells at today.
+ *   - a store read from its pages: the page of each problem (rereadStorePages);
+ *   - Walmart Canada, which has a connection and takes the price of a product
+ *     outside every promotion from its page (`pagePrices`): the page of the
+ *     problems that came from one, and Walmart's own promotion read of the
+ *     others — exactly those products, every other keeps its last reading.
+ * Sinks Direct, Stylish, Azuni, Best Buy and Walmart USA hand over all their
+ * prices in one answer (runPriceAlignment): nothing there is read one by one.
+ * `problems`: rows of the report ({ sku, url? }: a row with its page came from it).
+ * → the shape of rereadStorePages.
+ */
+export async function rereadProblems(target, problems, { task = null } = {}) {
+  const cfg = ALIGN_TARGETS[target];
+  if (cfg?.kind === 'page') return rereadStorePages(target, problems.map((p) => p.sku), { task });
+  if (!cfg?.pagePrices) throw new Error(`${cfg?.label ?? 'This channel'} hands over every price in one answer: run the analysis instead`);
+  const fromPage = [...new Set(problems.filter((p) => p.url).map((p) => p.sku))];
+  const fromStore = [...new Set(problems.filter((p) => !p.url).map((p) => p.sku))].filter((sku) => !fromPage.includes(sku));
+  const all = fromPage.length + fromStore.length;
+  const share = all ? fromStore.length / all : 0;
+  const bySku = {};
+  if (fromStore.length) {
+    const part = task?.part(0, share);
+    part?.count(0, fromStore.length, `Reading ${fromStore.length === 1 ? 'the product' : `${fromStore.length} products`} on ${cfg.short}…`);
+    for (const sku of fromStore) bySku[sku] = { state: 'unanswered', price: null, note: null };
+    let left = fromStore;
+    for (let call = 0; call < STORE_READ_CALLS && left.length; call += 1) {
+      const r = await refreshWalmartItems(cfg.market, { skus: left });
+      for (const sku of r.read) bySku[sku] = { state: 'read', price: null, note: null };
+      left = r.left.filter((sku) => !r.unknown.includes(sku));
+      part?.count(fromStore.length - left.length, fromStore.length, `${fromStore.length - left.length} of ${fromStore.length} read on ${cfg.short}`);
+      if (!r.read.length) break; // a call that read none: Walmart is not answering now
+    }
+    dropShared(`snapshot:${cfg.channel}`); // the reads just wrote a new one
+  }
+  const pages = fromPage.length ? await readPages(cfg, cfg.pagePrices, fromPage, task?.part(share, 1)) : null;
+  Object.assign(bySku, pages?.bySku ?? {});
+  const skus = [...fromStore, ...fromPage];
+  const count = (state) => skus.filter((sku) => bySku[sku].state === state).length;
+  const out = { asked: skus.length, bySku, read: count('read'), broken: count('broken'), sign: count('sign'), waiting: count('waiting'), unanswered: count('unanswered') };
+  logActivity({
+    action: 'sync',
+    entityType: 'channel',
+    entityId: cfg.key,
+    target: 'pim',
+    summary: `Price Alignment: the ${skus.length === 1 ? `problem of ${cfg.label} (${skus[0]})` : `${skus.length} problems of ${cfg.label}`} read again (${readWords(out)})`,
+    metadata: { store: cfg.key, asked: skus.length, from_the_connection: fromStore.length, from_their_page: fromPage.length, read: out.read, waiting: out.waiting, broken: out.broken, sign: out.sign, unanswered: out.unanswered, skus: skus.slice(0, 200) },
   });
   return out;
 }

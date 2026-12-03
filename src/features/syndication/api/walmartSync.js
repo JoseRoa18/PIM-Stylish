@@ -35,9 +35,16 @@ async function invokeWalmart(body = {}) {
  * stored for display but never scored against msrp_cad).
  * market 'ca': Walmart's item APIs don't serve the CA catalog; presence
  * comes from the latest MP_INVENTORY feed detail (SKU + ingestion status).
+ *
+ * `skus` (Canada): the promotion of exactly these products is read now and
+ * every other product keeps its last reading — Price Alignment's "Run fresh
+ * analysis". → also `read` (the ones read) and `left` (the ones the call had
+ * no time for, or Walmart's item list does not hold): ask again for those.
  */
-export async function refreshWalmartItems(market = 'us') {
-  const { total, items } = await invokeWalmart(market === 'ca' ? { market: 'ca' } : {});
+export async function refreshWalmartItems(market = 'us', { skus = null } = {}) {
+  const named = market === 'ca' && skus?.length ? [...new Set(skus)] : null;
+  const answer = await invokeWalmart(market === 'ca' ? { market: 'ca', ...(named ? { skus: named } : {}) } : {});
+  const { total, items } = answer;
 
   const isCa = market === 'ca';
   const okCount = isCa
@@ -55,5 +62,11 @@ export async function refreshWalmartItems(market = 'us') {
     results: items,
   });
 
-  return { total, okCount };
+  if (!named) return { total, okCount };
+  // A function that does not know `skus` yet (an older deploy) read by its
+  // own order: what it read of the ones asked is told by the reading's time.
+  const since = Date.now() - 3 * 60_000;
+  const read = answer.asked_read
+    ?? items.filter((i) => named.includes(i.sku) && Date.parse(i.promo_checked_at ?? '') >= since).map((i) => i.sku);
+  return { total, okCount, read, left: named.filter((sku) => !read.includes(sku)), unknown: answer.asked_unknown ?? [] };
 }

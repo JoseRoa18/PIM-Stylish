@@ -4,7 +4,12 @@
 // ever created, updated or deleted at Walmart. Exists so the browser never
 // sees the credentials (Supabase secrets) and to avoid CORS.
 //
-// Request body: { market?: 'us' | 'ca' } (default 'us')
+// Request body: { market?: 'us' | 'ca', promoLimit?: number, skus?: string[] } (default 'us')
+// - skus (Canada): read the promotion of exactly these products now — Price
+//   Alignment's "Run fresh analysis", which reads again the problems and
+//   nothing else (user, 2026-12-03). Every other product keeps its last
+//   reading; the answer names the ones read (`asked_read`) and the ones this
+//   call had no time for (`asked_left`: ask again for those).
 // - us: GET /v3/items → { sku, price, published, lifecycle }
 // - ca: Walmart's modern item-query API does NOT serve the CA catalog (every
 //   items/inventory read 404s even for SKUs the daily inventory feeds update),
@@ -50,10 +55,16 @@ Deno.serve(async (req) => {
 
   let market = "us";
   let bodyLimit = NaN;
+  // The products whose promotion is read now and no other (PIM SKUs).
+  let asked: Set<string> | null = null;
   try {
     const body = await req.json();
     if (body?.market === "ca") market = "ca";
     bodyLimit = Number(body?.promoLimit);
+    if (Array.isArray(body?.skus)) {
+      const list = body.skus.map((s: unknown) => String(s).trim()).filter(Boolean).slice(0, 400);
+      if (list.length) asked = new Set(list);
+    }
   } catch {
     // empty body → default market
   }
@@ -233,11 +244,18 @@ Deno.serve(async (req) => {
       const ranked = enriched.map((r) => ({ r, t: tier(r) })).filter((x) => x.t >= 0)
         .sort((a, b) => a.t - b.t || String(a.r.promo_checked_at ?? "").localeCompare(String(b.r.promo_checked_at ?? "")));
       const suspects = ranked.filter((x) => x.t === 0).length;
-      const queue = ranked.slice(0, promoLimit).map((x) => x.r);
+      // Asked for by name: exactly those products, whatever their turn in the
+      // order above — the oldest reading first, so a second call goes on where
+      // the first one ran out of time.
+      const queue = asked
+        ? enriched.filter((r) => asked!.has(String(r.sku)) || asked!.has(String(r.walmart_sku ?? "")))
+          .sort((a, b) => String(a.promo_checked_at ?? "").localeCompare(String(b.promo_checked_at ?? "")))
+        : ranked.slice(0, promoLimit).map((x) => x.r);
 
       const startedAt = Date.now();
       const failures: Record<string, number> = {};
       let checkedNow = 0;
+      const readNow = new Set<string>();
       for (const row of queue) {
         if (Date.now() - startedAt > 55_000) break;
         try {
@@ -253,6 +271,7 @@ Deno.serve(async (req) => {
           const d = await res.json();
           row.promo_checked_at = new Date().toISOString();
           checkedNow += 1;
+          readNow.add(String(row.sku));
           if (d?.status !== "OK") { row.price = null; row.discount_price = null; row.discount_start = null; row.discount_end = null; row.promo_id = null; continue; }
           // A SKU can hold two promotions on different days (a deal, and what is
           // left of the monthly one after it — channel-deals): the one whose days
@@ -275,7 +294,14 @@ Deno.serve(async (req) => {
       }
       const checked = enriched.filter((r) => r.promo_checked_at).length;
       const promosActive = enriched.filter((r) => r.discount_price != null).length;
-      return json({ ok: true, market: "ca", total: enriched.length, feedDate: feed.feedDate ?? null, items: enriched, promos_checked: checked, promos_checked_now: checkedNow, promo_members: members.size, promos_active: promosActive, suspects, partial: checked < enriched.length, failures, ms: Date.now() - startedAt });
+      // Asked by name: which were read, which this call had no time for or
+      // Walmart turned away, and which Walmart's item list does not hold.
+      const askedOut = asked ? {
+        asked_read: queue.filter((r) => readNow.has(String(r.sku))).map((r) => String(r.sku)),
+        asked_left: queue.filter((r) => !readNow.has(String(r.sku))).map((r) => String(r.sku)),
+        asked_unknown: [...asked].filter((s) => !queue.some((r) => String(r.sku) === s || String(r.walmart_sku ?? "") === s)),
+      } : {};
+      return json({ ok: true, market: "ca", total: enriched.length, feedDate: feed.feedDate ?? null, items: enriched, promos_checked: checked, promos_checked_now: checkedNow, promo_members: members.size, promos_active: promosActive, suspects, partial: checked < enriched.length, failures, ms: Date.now() - startedAt, ...askedOut });
     }
 
     const items: Array<{
