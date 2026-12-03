@@ -55,6 +55,9 @@ export default function WayfairPushDialog({ sku, supplier = 'CAN', market, label
   // Every mapped attribute (changed or identical) + the ones with no PIM value.
   const specAll = specs && !specs.error ? Object.entries(specs.diff ?? {}) : [];
   const specSkipped = specs && !specs.error ? Object.entries(specs.skipped ?? {}) : [];
+  // What the listing carries and Wayfair does not ask for on its class: never
+  // compared or sent, shown with the value Wayfair holds.
+  const specNotAsked = specs && !specs.error ? Object.entries(specs.notAsked ?? {}) : [];
   const [showAllSpecs, setShowAllSpecs] = useState(false);
   const steps = [
     { key: 'specs', label: 'Spec attributes', count: specChanges.length, note: specs?.error ? specs.error : specs ? `${specs.updates} mapped · ${specChanges.length} differ from Wayfair` : 'checking…' },
@@ -235,7 +238,7 @@ export default function WayfairPushDialog({ sku, supplier = 'CAN', market, label
                 {s.key === 'specs' && specAll.length > 0 && (
                   <div className="border-t border-outline-variant px-4 py-2 overflow-x-auto">
                     <button type="button" onClick={() => setShowAllSpecs(!showAllSpecs)} aria-expanded={showAllSpecs} className="text-label-md text-primary hover:underline">
-                      {showAllSpecs ? 'Show only the changes' : `Show all ${specAll.length} mapped attributes${specSkipped.length ? ` (+${specSkipped.length} without PIM value)` : ''}`}
+                      {showAllSpecs ? 'Show only the changes' : `Show all ${specAll.length} mapped attributes${specSkipped.length ? ` (+${specSkipped.length} without PIM value)` : ''}${specNotAsked.length ? ` · ${specNotAsked.length} more that Wayfair does not ask for` : ''}`}
                     </button>
                     {showAllSpecs && specs?.unmapped && Object.keys(specs.unmapped).length > 0 && (
                       <p className="mt-1 text-label-md text-on-surface-variant" title={Object.keys(specs.unmapped).join(' · ')}>
@@ -260,6 +263,14 @@ export default function WayfairPushDialog({ sku, supplier = 'CAN', market, label
                               <td className="py-1 pr-3">—</td>
                               <td className="py-1 pr-3">—</td>
                               <td className="py-1">Not sent · {why}</td>
+                            </tr>
+                          ))}
+                          {showAllSpecs && specNotAsked.map(([title, current]) => (
+                            <tr key={`not-asked-${title}`} className="border-t border-outline-variant/60 text-on-surface-variant">
+                              <td className="py-1 pr-3">{title}</td>
+                              <td className="py-1 pr-3">{current?.length ? current.join(', ') : '—'}</td>
+                              <td className="py-1 pr-3">—</td>
+                              <td className="py-1">Not sent · Wayfair does not ask for it{specs?.class?.className ? ` on ${specs.class.className}` : ''}</td>
                             </tr>
                           ))}
                         </tbody>

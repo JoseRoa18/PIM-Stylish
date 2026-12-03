@@ -330,14 +330,18 @@ const noFaucetDNA = (p: Product) => (isSinkCat(p) && !faucetIncluded(p) ? "Does 
 
 // Our stainless sinks are 18/10 steel: the PIM says "Stainless Steel", Wayfair
 // carries "Stainless Steel (18/10)" — the same thing (user rule 2026-09-16).
-// Sinks only: the faucet classes list plain "Stainless Steel". Wayfair's
-// "Granite" means natural stone; our composite (80% quartz) sinks are listed
-// as "Quartz" (the value the Product Addition validations accepted).
+// Sinks only: the faucet classes list plain "Stainless Steel".
+// A granite composite sink (the Pietra line) is "Granite" on Wayfair: the word
+// its listings held, the one the Excel new-listing file writes, and the team's
+// (user, 2026-12-03: "the material for the Pietra items is granite"). From
+// 2026-09-16 this rule answered "Quartz" (the composite is 80% quartz), and the
+// first spec pushes Wayfair applied — 2026-12-02 — wrote it over "Granite" on
+// 17 listings.
 export const wayfairMaterial = (p: Product): string => {
   const m = String(p.material ?? "").trim();
   const sink = /sink/.test(String(p.category ?? ""));
   if (sink && /^stainless steel$/i.test(m)) return "Stainless Steel (18/10)";
-  if (sink && /quartz|composite/i.test(m)) return "Quartz";
+  if (sink && /granite/i.test(m)) return "Granite";
   return m;
 };
 

@@ -143,9 +143,9 @@ const field = (p: Product, key: string): unknown => {
   return v == null || v === "" || (Array.isArray(v) && !v.length) ? attr(p)[key] : v;
 };
 const material = (p: Product) => text(p.material);
-// Wayfair's "Granite" means natural stone; our composite sinks (80% quartz)
-// are listed as Quartz, matching the copy and the validated test listings.
-const materialAnswer = (p: Product) => (/quartz|composite/i.test(material(p)) ? "Quartz" : material(p));
+// A granite composite sink is "Granite" on Wayfair, as its listings and the
+// Excel new-listing file say (user, 2026-12-03); it went as "Quartz" until then.
+const materialAnswer = (p: Product) => (/granite/i.test(material(p)) ? "Granite" : material(p));
 const listOf = (v: unknown): string[] =>
   Array.isArray(v) ? v.map(text).filter(Boolean) : text(v) ? text(v).split(/[;,/]|\band\b/i).map((s) => s.trim()).filter(Boolean) : [];
 const isSink = (p: Product) => /sink/.test(String(p.category ?? ""));

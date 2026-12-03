@@ -11,6 +11,9 @@
 //      (kitchen sinks, bathroom sinks, faucets, cutting boards, strainers…)
 //      maps exactly the attributes it carries, and attributeIds come from the
 //      live item — no hardcoded IDs, Wayfair renumbering can't break us.
+//      Only what Wayfair ASKS for that class is compared and sent: an attribute
+//      the listing carries that is no question of its class (`notAsked`) is
+//      left as Wayfair has it.
 //   4. Returns a diff (current vs new). Unless dryRun, runs the mutation
 //      (validateOnly=true by default — Wayfair validates without changing).
 //
@@ -31,6 +34,7 @@
 //                   WAYFAIR_SUPPLIER_ID, WAYFAIR_ENV
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { isExcluded, excludedMessage } from "../_shared/exclusions.ts";
+import { faucetIncluded } from "../_shared/includedFaucet.js";
 import {
   DNA_WHEN_PIECE_INCLUDED,
   FINISH_ALIAS,
@@ -96,6 +100,9 @@ async function getToken(clientId: string, clientSecret: string): Promise<string>
 // Attributes whose PIM value is a word a person picks or types on the product
 // page (the faucet a sink comes with): sent only when Wayfair's list has it.
 const OWN_LIST = new Set(["Faucet Material", "Faucet Type"]);
+// What the PIM says about the faucet a sink is sold with, beyond its finish:
+// no question of the Kitchen Sinks class, sent all the same for such a sink.
+const FAUCET_OF_THE_SINK = new Set(["Faucet Included", "Faucet Material", "Faucet Type"]);
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
@@ -195,6 +202,18 @@ Deno.serve(async (req) => {
     // The questions whose list is CLOSED: Wayfair takes no word of our own there
     // ("Custom entries are not allowed for this field").
     const closed = new Map<string, string[]>();
+    // What Wayfair asks for this kind of product TODAY: the attributes among the
+    // questions of its class (required, recommended or optional), by id and by
+    // title. A listing also carries attributes that are no question of its class
+    // — on a kitchen sink "Number of Colanders Included", "Number of Soap
+    // Dispensers Included", "Maximum Thickness - Deck", every "<piece> Included"
+    // — and those are Wayfair's to keep as they are: the push sent them like the
+    // rest until 2026-12-03, and offered changes on fields Wayfair does not ask
+    // for (Vladimir: "Wayfair does not require any of the fields I've
+    // highlighted").
+    const askedIds = new Set<string>();
+    const askedTitles = new Set<string>();
+    let questionsRead = false;
     const classNotes: string[] = [];
     if (item.class?.classId) {
       const qr = await call(
@@ -212,6 +231,12 @@ Deno.serve(async (req) => {
       for (const q of (qr.data?.productAddition?.questions ?? []) as Q[]) { flat.push(q); for (const c of q.childQuestions ?? []) flat.push(c); }
       // Safety: question ids must be the same numbering as the item's attributeIds.
       const numeric = (q: Q) => /^\d+$/.test(String(q.id)); // core::/media:: ids are not catalog attributes
+      for (const q of flat) {
+        if (!numeric(q) || !q.answerType) continue;
+        askedIds.add(String(q.id));
+        askedTitles.add(q.displayName);
+      }
+      questionsRead = !qr.errors && askedIds.size > 0;
       const mismatch = flat.find((q) => numeric(q) && byTitle.has(q.displayName) && byTitle.get(q.displayName)!.attributeId !== String(q.id));
       if (mismatch) classNotes.push(`question ids differ from item attribute ids ("${mismatch.displayName}") — blanks not filled`);
       else {
@@ -230,6 +255,20 @@ Deno.serve(async (req) => {
         if (added) classNotes.push(`${added} attribute(s) blank on Wayfair added from the class vocabulary`);
       }
     }
+    // Without the class's questions nothing says what Wayfair asks for: nothing
+    // is compared or sent on a guess. (No listing answered so in a read of all
+    // 352 that day.)
+    if (!questionsRead) {
+      return json({
+        error: `Wayfair did not return the questions of its "${item.class?.className ?? "?"}" class, so the PIM cannot tell which attributes it asks for. Try again in a moment.`,
+        notes: classNotes,
+      }, 502);
+    }
+    // The faucet a sink is sold with: the team asked for these to reach Wayfair
+    // by name (user, 2026-11-27), so they go where the PIM says a faucet comes
+    // with the sink, asked by the class or not.
+    const namedByTheTeam = (title: string) => FAUCET_OF_THE_SINK.has(title) && faucetIncluded(product as Product);
+    const asks = (title: string, attributeId: string) => askedIds.has(String(attributeId)) || askedTitles.has(title) || namedByTheTeam(title);
 
     // 3. Compute updates + diff — walk the item's own attribute titles so any
     // class maps exactly what it carries (exact rules first, then patterns).
@@ -238,6 +277,9 @@ Deno.serve(async (req) => {
     const skipped: Record<string, string> = {};
     // Wayfair attributes of the item with NO PIM rule (reported, never touched).
     const unmapped: Record<string, string[]> = {};
+    // Attributes the PIM has a rule for and Wayfair does not ask for on this
+    // class (reported with what the listing holds, never compared or sent).
+    const notAsked: Record<string, string[]> = {};
     // Case-insensitive; Wayfair spells Centre/Center per locale on the same item.
     const canon = (v: string) => v.trim().toLowerCase().replace(/\bcentre\b/g, "center");
     // The same word in Wayfair's two spellings: its lists are read in US English,
@@ -272,6 +314,7 @@ Deno.serve(async (req) => {
     for (const [title, wf] of byTitle) {
       const rule = ruleForTitle(title);
       if (!rule) { unmapped[title] = wf.current; continue; } // no PIM mapping
+      if (!asks(title, wf.attributeId)) { notAsked[title] = wf.current; continue; } // not a question of the class
       let raw: string | string[] = "";
       try { raw = rule(product as Product, ctx); } catch { raw = ""; }
       let values = (Array.isArray(raw) ? raw : [raw]).map((v) => String(v ?? "").trim()).filter(Boolean);
@@ -392,6 +435,7 @@ Deno.serve(async (req) => {
       diff,
       skipped,
       unmapped,
+      notAsked,
       notes: classNotes,
       // attribute id → title of everything sent: a problem Wayfair reports names its attribute by id.
       titles: Object.fromEntries(updates.map((u) => [u.attributeId, [...byTitle].find(([, v]) => v.attributeId === u.attributeId)?.[0] ?? ""])),
