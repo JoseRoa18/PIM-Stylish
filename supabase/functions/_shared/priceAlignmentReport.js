@@ -355,9 +355,28 @@ export function createPriceAlignment({ db, sharedLoad, readingsOfOneStore = fals
     // selling price is the discount while its window is open, and a discount
     // scheduled for the promo month already counts as the promo being in place.
     const today = etToday();
-    const day = (v) => (typeof v === 'string' ? v.slice(0, 10) : null);
+    // Best Buy keeps a discount's days seven hours behind UTC all year: a day
+    // runs 07:00:00Z → 06:59:59Z of the next UTC date, so a discount's last
+    // instant carries the date of the day AFTER its last day. Read by that
+    // date alone, a discount that had ended at 2 AM Eastern counted as running
+    // the whole day (2026-12-03, the day November closed in Canada: 51 offers
+    // back at MAP were listed as "below"). Walmart's rows carry plain days.
+    const BB_DAY_MS = 7 * 3600e3;
+    const instant = (v) => (typeof v === 'string' && v.length > 10 ? Date.parse(v) : NaN);
+    const day = (v) => {
+      if (typeof v !== 'string') return null;
+      const t = instant(v);
+      return Number.isNaN(t) ? v.slice(0, 10) : new Date(t - BB_DAY_MS).toISOString().slice(0, 10);
+    };
+    const now = Date.now();
     const livePrice = (o, promo) => {
       if (o.discount_price == null) return o.price ?? null;
+      // A Best Buy discount whose last instant has passed: the offer sells at
+      // its own price again, whatever the snapshot's `price` says — a snapshot
+      // taken while the discount still ran holds the discounted one, and the
+      // morning a promotion closes that snapshot is the midnight one.
+      const endAt = instant(o.discount_end);
+      if (Number.isFinite(endAt) && endAt < now) return o.origin_price ?? o.price ?? null;
       const start = day(o.discount_start);
       const end = day(o.discount_end);
       const active = (!start || start <= today) && (!end || end >= today);

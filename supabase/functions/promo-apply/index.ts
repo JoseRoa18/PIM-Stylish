@@ -34,6 +34,10 @@
 //     a safety net for a promotion not scheduled the day before.
 //   Manual "Run now" (body {sync:true}) RECONCILES: re-applies whatever
 //   should be live today on both markets, dates aside.
+//   Once a market's switch is finished (nothing owed to Wix), the run asks
+//   health-refresh for the snapshots of the channels that switched
+//   (SNAPSHOTS_AFTER), so Price Alignment does not compare today's prices
+//   with the stores as they were before midnight (2026-12-03).
 //
 // Auth: `x-cron-secret` header, the service-role key as Bearer, or an
 // authenticated ADMIN user (the Settings page's "Run now").
@@ -473,6 +477,48 @@ async function scheduleWalmart(market: "ca" | "us", promoId: number, dryRun: boo
   };
 }
 
+// ---------- the stores' snapshots after a switch ------------------------------
+
+// The channels whose prices change the night a market switches: the stores
+// this function pushes, and the Walmart whose promotion's window opens that
+// midnight. Best Buy is not one of them: its day turns at 2 AM Eastern, and
+// the report judges a discount by its own instants.
+const SNAPSHOTS_AFTER: Record<"us" | "ca", string[]> = {
+  us: ["sinksdirect_us", "walmart_us"],
+  ca: ["sinksdirect_ca", "azuni_ca", "walmart_ca"],
+};
+
+/**
+ * Asks health-refresh for these channels' snapshots (it answers at once and
+ * takes them on its own). Price Alignment and Listing Health read a channel's
+ * LAST snapshot against the prices expected today: the night Canada's
+ * December promotion began (2026-12-03) Sinks Direct Canada's snapshot was of
+ * 00:01, minutes before this function's 257 changes, and the page read 73 %
+ * aligned until the 6 AM snapshot. It never fails a run: the two daily
+ * snapshots come anyway.
+ */
+async function askSnapshots(keys: string[]): Promise<boolean> {
+  if (!keys.length) return false;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/health-refresh`, {
+      method: "POST",
+      headers: restHeaders,
+      // a store's catalog can take a few seconds to show a price just changed
+      body: JSON.stringify({ only: keys, after_ms: 20_000 }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) {
+      console.error(`[promo-apply] the snapshots of ${keys.join(", ")} were not taken: health-refresh answered ${res.status}`);
+      return false;
+    }
+    await res.body?.cancel();
+    return true;
+  } catch (err) {
+    console.error(`[promo-apply] the snapshots of ${keys.join(", ")} were not asked for:`, err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
 // ---------- the run ---------------------------------------------------------
 
 async function run(dryRun: boolean, reconcile: boolean, opts: { chain?: number; asOf?: string } = {}) {
@@ -910,6 +956,15 @@ async function run(dryRun: boolean, reconcile: boolean, opts: { chain?: number; 
     } catch (err) {
       console.error("[promo-apply] audit insert failed:", (err as Error).message);
     }
+  }
+
+  // -- 8. the stores are read again once a market's switch is finished -------
+  // Last of all, so it never delays a stamp or the audit entry. Only the run
+  // that leaves nothing owed to Wix asks: the first runs of a chain have
+  // changed part of the store.
+  if (!dryRun && !lockedByOther && (doUS || doCA) && wixOwed === 0) {
+    const keys = [...(doUS ? SNAPSHOTS_AFTER.us : []), ...(doCA ? SNAPSHOTS_AFTER.ca : [])];
+    report.snapshots = (await askSnapshots(keys)) ? keys : "not asked";
   }
 
   console.log("[promo-apply] report:", JSON.stringify(report));
