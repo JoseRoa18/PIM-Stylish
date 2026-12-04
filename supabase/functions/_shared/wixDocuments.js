@@ -57,6 +57,36 @@ const ANY_INSTALL = ['installation_manual', 'installation_undermount', 'installa
 const ANY_DXF = ['dxf_file', 'dxf_undermount', 'dxf_drop_in', 'dxf_top_mount'];
 
 /**
+ * The one document of each kind a product shows in a country: its link, or
+ * null where the PIM has none. `us` picks the language order — the USA takes
+ * the English file first, Canada the English + French one, then the other,
+ * then a language-neutral file; French-only or Spanish only when nothing else
+ * exists. A sink's own mounting picks its guide and DXF first.
+ * The stores' documents section (below) and the retailers' product files
+ * (retailerSheet.js) read it, so both link the same file.
+ */
+export function pickDocuments(product, docs, { us = false } = {}) {
+  const langs = us ? ['en', 'en_fr', null, 'en_es', 'fr'] : ['en_fr', 'en', null, 'fr', 'en_es'];
+  const pick = (kinds) => {
+    for (const kind of kinds) {
+      for (const lang of langs) {
+        const d = docs.find((x) => x.document_type === kind && (x.language ?? null) === lang && /^https?:\/\//i.test(x.storage_path ?? ''));
+        if (d) return d.storage_path;
+      }
+    }
+    return null;
+  };
+  const mount = mountOf(product);
+  return {
+    installation: pick([...(INSTALL_KINDS[mount] ?? []), ...ANY_INSTALL]),
+    cutOut: pick(['cut_out_template']),
+    dxf: pick([...(DXF_KINDS[mount] ?? []), ...ANY_DXF]),
+    specSheet: pick(['spec_sheet']),
+    spareParts: pick(['spare_parts_diagram']),
+  };
+}
+
+/**
  * The DOCUMENTS section from the PIM's documents (user, 2026-11-04: as with
  * the WHERE TO BUY links, a document the product does not have does not
  * appear). One link per kind, in the stores' own order and words:
@@ -69,23 +99,13 @@ const ANY_DXF = ['dxf_file', 'dxf_undermount', 'dxf_drop_in', 'dxf_top_mount'];
  * exists. Returns { html, count } — html null when the product has none.
  */
 export function buildDocumentsHtml(product, docs, site = null) {
-  const langs = US_SITES.has(site) ? ['en', 'en_fr', null, 'en_es', 'fr'] : ['en_fr', 'en', null, 'fr', 'en_es'];
-  const pick = (kinds) => {
-    for (const kind of kinds) {
-      for (const lang of langs) {
-        const d = docs.find((x) => x.document_type === kind && (x.language ?? null) === lang && /^https?:\/\//i.test(x.storage_path ?? ''));
-        if (d) return d.storage_path;
-      }
-    }
-    return null;
-  };
-  const mount = mountOf(product);
+  const picked = pickDocuments(product, docs, { us: US_SITES.has(site) });
   const links = [
-    ['INSTALLATION GUIDE', pick([...(INSTALL_KINDS[mount] ?? []), ...ANY_INSTALL])],
-    ['PDF CUT-OUT TEMPLATE', pick(['cut_out_template'])],
-    ['DXF FILE', pick([...(DXF_KINDS[mount] ?? []), ...ANY_DXF])],
-    [site === 'azuni_ca' ? 'SPEC SHEET' : 'SPEC. SHEET', pick(['spec_sheet'])],
-    ['SPARE PARTS DIAGRAM', SPARE_PARTS_SITES.has(site) ? pick(['spare_parts_diagram']) : null],
+    ['INSTALLATION GUIDE', picked.installation],
+    ['PDF CUT-OUT TEMPLATE', picked.cutOut],
+    ['DXF FILE', picked.dxf],
+    [site === 'azuni_ca' ? 'SPEC SHEET' : 'SPEC. SHEET', picked.specSheet],
+    ['SPARE PARTS DIAGRAM', SPARE_PARTS_SITES.has(site) ? picked.spareParts : null],
   ].filter(([, url]) => url);
   if (!links.length) return { html: null, count: 0 };
   return {

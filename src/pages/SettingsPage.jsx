@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useState } from 'react';
-import { CalendarClock, Loader2, AlertTriangle, CheckCircle2, Play, Zap, Package, RefreshCw, UserCheck, ShieldCheck, Send, KeyRound, MessageCircle } from 'lucide-react';
+import { CalendarClock, Loader2, AlertTriangle, CheckCircle2, Play, Zap, Package, RefreshCw, UserCheck, ShieldCheck, Send, KeyRound, MessageCircle, FileSpreadsheet } from 'lucide-react';
 import { useConfirm } from '@/components/ui/ConfirmProvider';
 import { getAppSetting, saveAppSetting, runPromoApplyNow } from '@/features/settings/api/appSettings';
 import { getInventoryReport, refreshInventory, describeInventoryPull, stockAge } from '@/features/pricing/api/inventory';
@@ -15,6 +15,7 @@ import SecuritySettings from '@/features/auth/components/SecuritySettings';
 import { startTask } from '@/lib/taskProgress';
 import { setOdooPush, listOdooPending } from '@/features/odoo/api/odooPush';
 import AssistantSettings from '@/features/assistant/components/AssistantSettings';
+import RetailerFilesSection from '@/features/settings/components/RetailerFilesSection';
 
 function monthLabel(period) {
   if (!period) return '';
@@ -655,6 +656,7 @@ const SECTIONS = [
   { key: 'warranty', label: 'Warranty documents', icon: ShieldCheck, group: 'PIM rules', admin: true },
   { key: 'stock', label: 'Stock', icon: Package, group: 'PIM rules', admin: true },
   { key: 'odoo', label: 'Odoo', icon: Send, group: 'PIM rules', admin: true },
+  { key: 'retailers', label: 'Retailer files', icon: FileSpreadsheet, group: 'PIM rules', admin: true },
   { key: 'assistant', label: 'Assistant', icon: MessageCircle, group: 'PIM rules', admin: true },
 ];
 
@@ -720,6 +722,7 @@ export default function SettingsPage() {
           {active.key === 'warranty' && <WarrantySection />}
           {active.key === 'stock' && <InventorySection />}
           {active.key === 'odoo' && <OdooSection />}
+          {active.key === 'retailers' && <RetailerFilesSection />}
           {active.key === 'assistant' && <AssistantSettings />}
         </div>
       </div>

@@ -1,5 +1,9 @@
 {
   "rewrites": [
+    {
+      "source": "/retailers/:file",
+      "destination": "https://vcmizxflfjcpxeccezlc.supabase.co/storage/v1/object/public/retailer-files/:file"
+    },
     { "source": "/(.*)", "destination": "/" }
   ]
 }
