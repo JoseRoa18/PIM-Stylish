@@ -336,6 +336,31 @@ export function ronaServicePage(info, availability, url) {
     return null; // a record this does not understand reads as nothing
   }
 }
+/**
+ * A Rona product's PRICE alone, from the availability route — for a link whose
+ * rows already hold the product's record as a confirmed match (user,
+ * 2026-12-03: every marketplace read whole, every weekday). The article's
+ * record (model, GTIN, reviews, the page's path) does not change from one day
+ * to the next, so the check asks for it once a week and on the other days for
+ * the price and the stock only: half the requests on a service that turns one
+ * in four away, and a reading that needs one answer instead of two. The
+ * reading names no model: the rows keep the model check they have. null
+ * unless the address names an article and the answer carries a price.
+ */
+export function ronaPricePage(availability, url) {
+  try {
+    const article = ronaArticleOf(url);
+    const price = ronaServiceRead(availability);
+    if (!article || !price) return null;
+    return clean({
+      ids: [], gtins: [], options: [],
+      price: price.price, wasPrice: price.wasPrice, currency: "CAD", inStock: price.inStock,
+      itemId: article, source: "item service (price)",
+    });
+  } catch {
+    return null;
+  }
+}
 
 // ---------------------------------------------------------------- the SKU check
 // The PIM's products, to recognise a SKU or UPC that a page names and to tell

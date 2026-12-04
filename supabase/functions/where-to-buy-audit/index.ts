@@ -25,10 +25,13 @@
 //                unlocker does not hand over in the minute a request may
 //                last is asked for and collected by a later call (2026-11-27,
 //                see "ask now, collect later"). Rhythm
-//                (user, 2026-10-26): every link on Monday, Wednesday and
-//                Friday from 1 AM Eastern, a new one right away, a link
-//                without an answer again after a few hours that day
-//                (`next_check_at`, see "check days"). Called by cron every 10 minutes (each call chains
+//                (user, 2026-12-03): every link from Monday to Friday, from
+//                1 AM Eastern (it was Monday, Wednesday and Friday since
+//                2026-10-26), a new one right away, a link without an answer
+//                again within the hour and through that day
+//                (`next_check_at`, see "check days"), all of it inside the
+//                month's Bright Data limit (see "Bright Data's month").
+//                Called by cron every 10 minutes (each call chains
 //                the next batch until nothing is due) and from the UI;
 //                `skus: [...]` re-checks those products' links now.
 // mode "p2s"   — applies a Price2Spy matrix report (parsed in the browser:
@@ -74,6 +77,16 @@
 // mode "publish" — writes the next products of the publish queue to the
 //                Stylish pages (cron every 5 minutes; the check calls also
 //                drain it when they have time left).
+// mode "pass-report" — how whole today's read is, store by store: the
+//                addresses of each store, how many have their answer since the
+//                read began, and what was said for the ones without (user,
+//                2026-12-03: "asegurándonos de leer todos los MKs"). It only
+//                reads; the check keeps the day's own copy at 8 AM and at
+//                6 PM Eastern (app_settings.where_to_buy_pass_report, see
+//                passReport).
+// mode "budget" — ScraperAPI's credits and today's share of them, and Bright
+//                Data's month: spent, the limit and today's plan (reads the
+//                two accounts; spends nothing).
 // mode "status"— count of rows due for a probe.
 //
 // Verdicts (user rules 2026-09-15 and 2026-10-19 — the list says OK or Broken):
@@ -121,7 +134,7 @@
 
 import { resolveWixSite, siteSells } from "../_shared/wixSites.ts";
 import { WTB_RETAILERS, wtbRetailer, cleanWtbUrl, linksToShow, isHiddenLink, withWhereToBuySection } from "../_shared/whereToBuy.js";
-import { readProductPage, menardsRead, lowesRecordRead, pimCatalog, skuCheck, SURE_READERS, ronaServiceUrl, withRonaService, ronaServiceFor, ronaInfoFor, ronaServiceRead, ronaServicePage, buyBoxOffersUrl, withBuyBoxOffers } from "../_shared/pageProduct.js";
+import { readProductPage, menardsRead, lowesRecordRead, pimCatalog, skuCheck, SURE_READERS, ronaServiceUrl, withRonaService, ronaServiceFor, ronaInfoFor, ronaServiceRead, ronaServicePage, ronaPricePage, buyBoxOffersUrl, withBuyBoxOffers } from "../_shared/pageProduct.js";
 import { normSku } from "../_shared/pageReaders/common.js";
 import { PAGE_STORES, readingCounts, followsMonthlyPromo, nothingToSell } from "../_shared/pageStores.js";
 import { priceOff } from "../_shared/priceTolerance.js";
@@ -155,7 +168,20 @@ const SCRAPERAPI_KEY = Deno.env.get("SCRAPERAPI_KEY") ?? "";
 const SITES = ["stylish_ca", "stylish_us", "azuni_ca"];
 const sellsOn = (siteKey: string, brand: string | null | undefined) => siteSells(resolveWixSite(siteKey), brand);
 const SIGN_HOURS = 48;      // the gap between two soft signals
-const RETRY_HOURS = 3;      // no answer: again after 3 h, 6 h, … at most a day (within the pass day)
+// No answer: the link is tried again the same day — 20 minutes later, then 40,
+// an hour and two hours, then 3 h, 6 h, 9 h… at most a day (within the pass
+// day: onPass). Until 2026-12-03 the first retry came 3 hours later and the
+// third 9 hours after the second, so a store that turned requests away for an
+// hour left its links unread until the evening, or until the next pass: that
+// morning 54 of Rona's 330 addresses missed three tries in twenty minutes
+// while its service blocked ("Page block detected"), and the same addresses
+// answered 15 times in 16 when asked again that afternoon (user: "haz que las
+// lecturas se hagan perfectas … y completas"). A try the services turn down
+// is not billed, so the earlier tries cost nothing.
+const RETRY_MIN = [20, 40, 60, 120];
+const RETRY_STEP_HOURS = 3; // after those: 3 h, 6 h, 9 h…
+const retryAfterMs = (fails: number) =>
+  (fails <= RETRY_MIN.length ? RETRY_MIN[Math.max(1, fails) - 1] : Math.min(RETRY_STEP_HOURS * (fails - RETRY_MIN.length), 24) * 60) * 60e3;
 const JOB_POLL_MIN = 10;    // Menards async job: first look after 10 minutes
 const JOB_GIVEUP_HOURS = 6; // … still running after 6 h counts as a soft signal
 const LEASE_MIN = 15;       // a batch claims its links for 15 min (no double work)
@@ -166,22 +192,29 @@ const STANDARD_SHARE = 0.6; // a portal is "standard" when 60% of the pages link
 const NEVER = "2999-01-01T00:00:00.000Z"; // scan-time verdicts are never probed
 
 // ---------------------------------------------------------------- check days
-// The links are checked three times a week (user, 2026-10-26: "todos los días
-// lunes, miércoles y viernes a partir de la 1am hora Canadá Cambridge"): a
-// link with an answer is due again at 1:00 AM Eastern on the next Monday,
-// Wednesday or Friday, and the check calls (every 10 minutes) work through
-// them that day; one that got no answer is tried again later the same day,
-// else at the next pass. A link never verified yet (new or changed — checked
-// right away) and the promotion re-reads (promoReread, dealReread) go on any
-// day (user's choice the same day). Before: OK every 3 days, broken every 2.
-const PASS_TZ = "America/Toronto"; // Cambridge, Ontario
-const PASS_WEEKDAYS = [1, 3, 5];   // Monday, Wednesday, Friday
-const PASS_HOUR = 1;               // from 1:00 AM
-// BB&B and Overstock are opened only through ScraperAPI (ultra premium, 30
-// credits a page, and 10) and one pass of them took ~7,900 of the plan's
-// 100,000 monthly credits; a whole pass took ~16,000 on 2026-10-30. They are
-// checked twice a week, Monday and Friday (user, 2026-10-31: "2 por semana").
-const PASS_WEEKDAYS_FOR: Record<string, number[]> = { bbb_us: [1, 5], overstock_us: [1, 5] };
+// The links are checked every weekday (user, 2026-12-03: "que se lean más
+// seguido" — "Sí, de lunes a viernes", from 1 AM as before; it was Monday,
+// Wednesday and Friday since 2026-10-26, "a partir de la 1am hora Canadá
+// Cambridge"): a link with an answer is due again at 1:00 AM Eastern on the
+// next weekday, and the check calls (every 10 minutes) work through them that
+// day; one that got no answer is tried again the same day (retryAfterMs), else
+// at the next pass. A link never verified yet (new or changed — checked right
+// away) and the promotion re-reads (promoReread, dealReread) go on any day.
+// On Saturday and Sunday only the links that need attention are read
+// (dailyReread, middayReread). What the month's Bright Data limit cannot pay
+// for is dropped a weekday at a time (see "Bright Data's month").
+const PASS_TZ = "America/Toronto";     // Cambridge, Ontario
+const PASS_WEEKDAYS = [1, 2, 3, 4, 5]; // Monday to Friday
+const PASS_HOUR = 1;                   // from 1:00 AM
+// BB&B and Overstock go through ScraperAPI's counted credits (Overstock 10 a
+// page; BB&B 30 on its ultra premium route when Bright Data does not open it),
+// 100,000 a month. They are checked on Monday, Wednesday and Friday (user,
+// 2026-12-03, told that the credits allow three passes a week and not five:
+// "Sí, dale"; it was Monday and Friday since 2026-10-31, "2 por semana"). A
+// pass of both took ~4,000 credits that week, with Bright Data opening most of
+// BB&B: 13 passes a month and the days between them (DAILY_SCRAPERAPI_MAX)
+// stay under the plan.
+const PASS_WEEKDAYS_FOR: Record<string, number[]> = { bbb_us: [1, 3, 5], overstock_us: [1, 3, 5] };
 const passWeekdays = (retailer?: string) => (retailer && PASS_WEEKDAYS_FOR[retailer]) || PASS_WEEKDAYS;
 const WEEKDAY: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 // The local day ("2026-10-26"), weekday and hour of an instant in Eastern time.
@@ -965,7 +998,9 @@ interface PageRead {
 }
 // `refused`: the service itself turned the request down (a bad address) — asking again changes nothing.
 // `fromService`: the reading is the store's item service's, not a page's (Rona, ronaByService).
-interface Outcome { kind: Kind; via?: Method; status?: number | null; note?: string | null; finalUrl?: string | null; jobId?: string; page?: PageRead | null; priceBlind?: boolean; fromService?: boolean; title?: string; soldOut?: string; down?: boolean; refused?: boolean }
+// `priceOnly`: the reading is a price and a stock alone, for a link whose rows hold their model check (Rona between two reads of its record).
+// `until`: a link put off ("later") is due again then — not at once, nor five minutes later.
+interface Outcome { kind: Kind; via?: Method; status?: number | null; note?: string | null; finalUrl?: string | null; jobId?: string; page?: PageRead | null; priceBlind?: boolean; fromService?: boolean; priceOnly?: boolean; until?: string; title?: string; soldOut?: string; down?: boolean; refused?: boolean }
 
 const METHOD_LABEL: Record<Method, string> = { direct: "Direct", brightdata: "Bright Data", scraperapi: "ScraperAPI", scraper: "Bright Data scraper" };
 // ScraperAPI works on a page for up to 70 seconds before it gives up (a 500,
@@ -1336,12 +1371,27 @@ function ronaHedged(url: string, accept: (body: string) => boolean, stopAt: numb
     start();
   });
 }
+// The RECORD is asked once a week (2026-12-03: every weekday is read now, and
+// the reads must be whole — that morning 54 of Rona's 330 addresses went
+// unread while the service blocked half its requests). A product's record —
+// its model, GTIN, reviews and the path of its page — does not change from one
+// day to the next; its price and stock do. So for an address whose rows all
+// stand OK on a confirmed match (`known`), the record is asked on
+// RONA_RECORD_WEEKDAY, and when a person asks for the link, and the other days
+// the reading is the price route's alone (ronaPricePage: the rows keep the
+// model check they have): one answer instead of two, and half the requests on
+// a service that turns one in four away. On such an address a record that
+// gives nothing no longer loses the price that came with it. An address not
+// confirmed yet — new, changed, or last read on another product — needs both,
+// as before; and a record that ANSWERS as another product, or as none, is
+// never papered over with the price: no reading.
+const RONA_RECORD_WEEKDAY = 1; // Monday
 /**
  * A Rona link read from Rona's item service: an OK outcome with the reading a
- * page gives, `later` when Bright Data says to wait (its rate limit, or its
- * brake on the site), or null (not a Rona product address, no time left, or
- * no reading this time). `why` takes what each route said when it gave
- * nothing ("record: …", "price: …").
+ * page gives (or, `priceOnly`, its price and stock alone), `later` when Bright
+ * Data says to wait (its rate limit, or its brake on the site), or null (not a
+ * Rona product address, no time left, or no reading this time). `why` takes
+ * what each route said when it gave nothing ("record: …", "price: …").
  */
 async function ronaByService(row: DueRow, deadline: number, why: string[] = []): Promise<Outcome | null> {
   if (row.retailer !== "rona" || !BRIGHTDATA_API_TOKEN) return null;
@@ -1349,20 +1399,37 @@ async function ronaByService(row: DueRow, deadline: number, why: string[] = []):
   const price = ronaServiceFor(row.url);
   const stopAt = Math.min(Date.now() + RONA_ALONE_MS, deadline - 3000);
   if (!info || !price || stopAt - Date.now() < 20000) return null;
+  const known = row.known === true;
+  const wantRecord = !known || row.record !== false;
   const stop = new AbortController();
-  // A route that gave nothing ends the other one: the reading needs both.
-  const both = (a: RonaAnswer): RonaAnswer => { if (!a || "stop" in a) stop.abort(); return a; };
   const said = (route: string) => (reason: string) => { const line = `${route}: ${reason}`; if (!why.includes(line)) why.push(line); };
+  const nothing = (a: RonaAnswer) => !a || "stop" in a;
+  // What the record's answer was — the first body decides (ronaHedged): this
+  // address's product, or not (another product's, or one the reader cannot read).
+  let recordIs: boolean | null = null;
+  const isRecord = (body: string) => { const ok = ronaServicePage(body, null, row.url) !== null; recordIs ??= ok; return ok; };
+  // No reading without the price: a price route that gave nothing ends the
+  // other one. The record's ends the price route only where the reading needs
+  // the record — an address not confirmed yet, or a record that is not the product's.
   const [record, offer] = await Promise.all([
-    ronaHedged(info, (body) => ronaServicePage(body, null, row.url) !== null, stopAt, stop.signal, said("record")).then(both),
-    ronaHedged(price, (body) => ronaServiceRead(body) !== null, stopAt, stop.signal, said("price")).then(both),
+    wantRecord
+      ? ronaHedged(info, isRecord, stopAt, stop.signal, said("record")).then((a) => { if (nothing(a) && (!known || recordIs === false)) stop.abort(); return a; })
+      : Promise.resolve<RonaAnswer>(null),
+    ronaHedged(price, (body) => ronaServiceRead(body) !== null, stopAt, stop.signal, said("price")).then((a) => { if (nothing(a)) stop.abort(); return a; }),
   ]);
   stop.abort(); // a request that lost, if one is still out
-  const wait = [record, offer].find((a): a is { stop: RonaStop } => Boolean(a) && "stop" in (a as object));
-  if (wait) return { kind: "later", via: "brightdata", note: RONA_WAIT_NOTE[wait.stop] };
-  if (!record || !offer || !("body" in record) || !("body" in offer)) return null;
-  const page = ronaServicePage(record.body, offer.body, row.url) as PageRead | null;
-  return page ? { kind: "ok", via: "brightdata", status: 200, note: null, page, fromService: true } : null;
+  const waits = (a: RonaAnswer): a is { stop: RonaStop } => Boolean(a) && "stop" in (a as object);
+  if (waits(offer)) return { kind: "later", via: "brightdata", note: RONA_WAIT_NOTE[offer.stop] };
+  if (!known && waits(record)) return { kind: "later", via: "brightdata", note: RONA_WAIT_NOTE[record.stop] };
+  // A record that answered as another product is never papered over with the price.
+  if (recordIs === false || !offer || !("body" in offer)) return null;
+  if (record && "body" in record) {
+    const page = ronaServicePage(record.body, offer.body, row.url) as PageRead | null;
+    return page ? { kind: "ok", via: "brightdata", status: 200, note: null, page, fromService: true } : null;
+  }
+  if (!known) return null;
+  const page = ronaPricePage(offer.body, row.url) as PageRead | null;
+  return page ? { kind: "ok", via: "brightdata", status: 200, note: null, page, fromService: true, priceOnly: true } : null;
 }
 
 // One request that waits for the page: Bright Data cuts it at 60 seconds.
@@ -1483,6 +1550,9 @@ async function collectLater(row: DueRow, deadline: number): Promise<Outcome> {
 // "first" (ask for it straight away, without the wait).
 async function viaBrightData(row: DueRow, deadline: number, later: LaterMode = "never"): Promise<Outcome> {
   if (!BRIGHTDATA_API_TOKEN) return { kind: "none", via: "brightdata", note: "not configured" };
+  // The month's limit is reached: nothing more is asked of Bright Data, and the link waits for its next read.
+  const held = bdHeld(row);
+  if (held) return held;
   // Rona is read from its item service (ronaByService): a reading, Bright
   // Data's word to wait (the link is put off, no miss), or a miss, tried again
   // soon the first times (patchFor). Its page is never asked for.
@@ -1717,8 +1787,12 @@ async function checkScraper(store: ScraperStore, leads: DueRow[]): Promise<Array
       for (const row of rows) out.push({ row, o: { kind: "none", via: "scraper", note: (e as Error).message.slice(0, 80) } });
     }
   }
-  // New ones: one job for the batch.
-  const fresh = leads.filter((r) => !r.job_id).slice(0, SCRAPER_BATCH);
+  // New ones: one job for the batch — none at the month's limit (the links wait for their next read).
+  const fresh: DueRow[] = [];
+  for (const row of leads.filter((r) => !r.job_id).slice(0, SCRAPER_BATCH)) {
+    const held = bdHeld(row);
+    if (held) out.push({ row, o: { ...held, via: "scraper" } }); else fresh.push(row);
+  }
   if (fresh.length) {
     try {
       const r = await fetch(`https://api.brightdata.com/datasets/v3/trigger?dataset_id=${store.dataset}&include_errors=true&format=json`, {
@@ -1731,6 +1805,375 @@ async function checkScraper(store: ScraperStore, leads: DueRow[]): Promise<Array
     }
   }
   return out;
+}
+
+// ---------------------------------------------------------------- Bright Data's month
+// The reads have a monthly limit on Bright Data: 250 USD (user, 2026-12-03:
+// "que se lean más seguido, con un límite mensual de 250$" — "solo Bright";
+// ScraperAPI's plan is apart, paced by its own credits above). A full read of
+// every store cost about 7 USD that week (4,469 pages on 2026-12-02: 6.70 USD,
+// at 1.50 USD a thousand pages the unlocker hands over), so a read every
+// weekday is about 200 USD a month with the reads of the links that need
+// attention: under the limit — and the limit is kept by the check itself.
+//   - WHAT IS SPENT is Bright Data's own word: GET /zone/cost of the
+//     unlocker's zone (`back_m0` = the month so far, its months and days being
+//     UTC's; read again every BD_COST_FRESH_MS), plus the records its
+//     ready-made scrapers delivered this month (Menards; Lowe's when it is the
+//     backup) at BD_SCRAPER_USD each — their cost is in no answer this key may
+//     read, so that part is an estimate (~200 records a pass).
+//   - EACH DAY, the first check call from 1 AM decides whether the day's full
+//     read fits (bdPlanDay): what is left of the limit, less BD_SAFETY_USD,
+//     against what the rest of the month costs — a day with a full read (the
+//     median of the last ones as Bright Data billed them, BD_PASS_DAY_USD
+//     until there are two) and a day without one. While every weekday fits,
+//     every weekday is read. When they do not, weekdays are dropped in this
+//     order — Tuesday and Thursday first (the rhythm it had before), then
+//     Wednesday, then Friday, then Monday (BD_TIERS) — and the widest set the
+//     money still pays for is the rhythm from that day, decided again each
+//     morning. On a weekday that is dropped, the links of the stores Bright
+//     Data reads wait for the next read (deferPass) and the ones that need
+//     attention — Broken, Wrong product, Other finish, Out of stock with
+//     stock of ours — are read all the same ("dejando primero los links con
+//     problema", as he was told). The stores that cost Bright Data nothing
+//     keep their read that day: the ones the PIM opens by itself (Sinks
+//     Direct and the dealers), and BB&B and Overstock on their own days.
+//   - AT THE LIMIT the automatic reads stop until the month turns (`stop`:
+//     spent ≥ limit − BD_SAFETY_USD, the cost being minutes old), and a read a
+//     person asks for stops at the limit itself (`stopAsked`). A link held
+//     this way is put off to its next read with no miss counted (bdHeld); the
+//     pages the PIM opens by itself and ScraperAPI's stores go on.
+//   - When Bright Data's cost cannot be read, the last figure stands; one
+//     older than a day counts as the limit reached only when it already stood
+//     within three days' reads of it — far from the limit, a cost that cannot
+//     be read must not stop the reads.
+// app_settings.brightdata_budget holds it: the month, what is spent, the day's
+// plan with its reason, and the last days' cost. `limit` there is the figure
+// in force (BD_MONTH_USD when it holds none); mode "budget" shows it all.
+const BD_BUDGET_KEY = "brightdata_budget";
+const BD_MONTH_USD = 250;
+const BD_SAFETY_USD = 5;
+const BD_COST_FRESH_MS = 15 * 60e3;
+const BD_SCRAPERS_FRESH_MS = 60 * 60e3; // the scrapers' records: once an hour is enough
+const BD_BLIND_MS = 24 * 3600e3;
+const BD_PASS_DAY_USD = 9;   // a day with a full read, until the last ones say
+const BD_OFF_DAY_USD = 1.5;  // a day without one (the links that need attention)
+const BD_SCRAPER_USD = 0.0015; // a record of a ready-made scraper (Bright Data's list price, 1.50 USD a thousand)
+// The weekdays read, from every weekday down to none: the first set the money pays for.
+const BD_TIERS: number[][] = [[1, 2, 3, 4, 5], [1, 3, 5], [1, 5], [1], []];
+const BD_LIMIT_NOTE = "the month's Bright Data limit is reached";
+interface BdDay { usd: number | null; pass: boolean }
+interface BdBudget {
+  month: string; limit: number;
+  spent: number; unlocker: number; scrapers: number; scraperRecords: number;
+  at: string | null; scrapersAt: string | null; error: string | null;
+  stop: boolean; stopAsked: boolean;
+  // The day's plan (an Eastern day), fixed by its first check call from 1 AM.
+  day: string | null; pass: boolean | null; weekdays: number[] | null; why: string | null;
+  passUsd: number | null; offUsd: number | null;
+  attention: { pages: number; rows: number } | null; deferred: number | null;
+  days: Record<string, BdDay>;
+  // The last copy of the day's read that was kept ("<day>@<hour>", see passReport).
+  reported: string | null;
+}
+// The budget as the call's start read it (null: not read in this instance yet — nothing is held).
+let bdBudget: BdBudget | null = null;
+const round2 = (v: number) => Math.round(v * 100) / 100;
+const utcMonth = (t: Date) => t.toISOString().slice(0, 7);
+const weekdayOf = (day: string) => new Date(`${day}T12:00:00Z`).getUTCDay();
+const medianOf = (v: number[]): number | null => {
+  const s = [...v].sort((a, b) => a - b);
+  return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : null;
+};
+const emptyBudget = (month: string, limit = BD_MONTH_USD): BdBudget => ({
+  month, limit, spent: 0, unlocker: 0, scrapers: 0, scraperRecords: 0, at: null, scrapersAt: null, error: null,
+  stop: false, stopAsked: false, day: null, pass: null, weekdays: null, why: null, passUsd: null, offUsd: null,
+  attention: null, deferred: null, days: {}, reported: null,
+});
+/** A link Bright Data may not be asked for now (the month's limit): put off to its next read, no miss. */
+function bdHeld(row: { retailer: string; asked?: boolean }): Outcome | null {
+  if (!bdBudget || !(row.asked ? bdBudget.stopAsked : bdBudget.stop)) return null;
+  return { kind: "later", via: "brightdata", note: BD_LIMIT_NOTE, until: nextPassAt(new Date(), row.retailer) };
+}
+
+async function bdGet(path: string): Promise<unknown> {
+  const r = await fetch(`https://api.brightdata.com${path}`, { headers: { Authorization: `Bearer ${BRIGHTDATA_API_TOKEN}` }, signal: AbortSignal.timeout(12000) });
+  if (!r.ok) { await r.body?.cancel().catch(() => {}); throw new Error(`Bright Data ${path.split("?")[0]}: HTTP ${r.status}`); }
+  return await r.json();
+}
+// The zone's cost: { "<account>": { back_m0: { cost }, back_d0: …, custom: { cost } } }.
+// Without dates: the month so far (back_m0) and the last days; with `from` =
+// `to` = a day: that day (custom) — read 2026-12-03 against its panel.
+async function zoneCosts(query = ""): Promise<Record<string, { cost?: number } | undefined>> {
+  const j = await bdGet(`/zone/cost?zone=${encodeURIComponent(BRIGHTDATA_ZONE)}${query}`);
+  const account = j && typeof j === "object" ? Object.values(j as Record<string, unknown>)[0] : null;
+  if (!account || typeof account !== "object") throw new Error("Bright Data's cost answer names no account");
+  return account as Record<string, { cost?: number } | undefined>;
+}
+// The records the ready-made scrapers delivered this month (their jobs' own count).
+async function scraperRecords(month: string): Promise<number> {
+  let n = 0;
+  for (const s of Object.values(SCRAPERS)) {
+    for (let skip = 0; skip < 10000; skip += 1000) {
+      const list = await bdGet(`/datasets/v3/snapshots?dataset_id=${s.dataset}&status=ready&from_date=${month}-01&limit=1000&skip=${skip}`);
+      const jobs = Array.isArray(list) ? list as Array<{ created?: string; dataset_size?: number }> : [];
+      for (const job of jobs) if (String(job?.created ?? "").startsWith(month)) n += Number(job?.dataset_size) || 0;
+      if (jobs.length < 1000) break;
+    }
+  }
+  return n;
+}
+async function saveBudget(b: BdBudget) {
+  await rest("app_settings?on_conflict=key", {
+    method: "POST",
+    headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify({ key: BD_BUDGET_KEY, value: b, updated_at: new Date().toISOString() }),
+  });
+}
+async function logBudget(summary: string, metadata: Record<string, unknown>) {
+  try {
+    await rest("audit_log", { method: "POST", body: JSON.stringify({ actor_id: null, actor_email: null, actor_name: "PIM (Where to Buy check)", action: "sync", entity_type: "channel", entity_id: "where_to_buy", target: "pim", summary, metadata }) });
+  } catch (e) { console.warn("[where-to-buy] audit log failed:", (e as Error).message); }
+}
+
+/**
+ * The month's budget: read, its cost read again when the figure is old
+ * (`fresh`: now), the limit applied — and, for a call of the chains (`plan`),
+ * the day's plan when this is its first call from 1 AM. It never throws: with
+ * nothing readable the last budget of this instance stands, else nothing is held.
+ */
+async function bdBudgetNow(opts: { plan?: boolean; fresh?: boolean } = {}): Promise<BdBudget> {
+  const now = new Date();
+  const month = utcMonth(now);
+  let b: BdBudget;
+  try {
+    const saved = (await rest<Array<{ value: Partial<BdBudget> | null }>>(`app_settings?select=value&key=eq.${BD_BUDGET_KEY}`))[0]?.value;
+    b = saved && typeof saved === "object" ? { ...emptyBudget(month), ...saved, days: { ...(saved.days ?? {}) } } : emptyBudget(month);
+    if (!(Number(b.limit) > 0)) b.limit = BD_MONTH_USD;
+  } catch (e) {
+    console.warn(`[where-to-buy] Bright Data's budget was not read: ${(e as Error).message}`);
+    return (bdBudget ??= emptyBudget(month));
+  }
+  let changed = false;
+  // A new month (Bright Data's, UTC): nothing spent yet; the next read of the cost says.
+  if (b.month !== month) { b = { ...emptyBudget(month, b.limit), day: b.day, pass: b.pass, weekdays: b.weekdays, why: b.why, passUsd: b.passUsd, offUsd: b.offUsd, days: b.days, reported: b.reported }; changed = true; }
+  const old = (at: string | null, ms: number) => !at || now.getTime() - Date.parse(at) > ms;
+  if (BRIGHTDATA_API_TOKEN && (opts.fresh || old(b.at, BD_COST_FRESH_MS))) {
+    try {
+      const unlocker = Number((await zoneCosts()).back_m0?.cost);
+      if (!Number.isFinite(unlocker) || unlocker < 0) throw new Error("Bright Data's cost answer has no figure for the month");
+      let { scraperRecords: records, scrapersAt } = b;
+      if (opts.fresh || old(scrapersAt, BD_SCRAPERS_FRESH_MS)) {
+        try { records = await scraperRecords(month); scrapersAt = now.toISOString(); } catch (e) { console.warn(`[where-to-buy] the scrapers' records were not read: ${(e as Error).message}`); }
+      }
+      const scrapers = round2(records * BD_SCRAPER_USD);
+      b = { ...b, unlocker: round2(unlocker), scrapers, scraperRecords: records, scrapersAt, spent: round2(unlocker + scrapers), at: now.toISOString(), error: null };
+    } catch (e) {
+      b = { ...b, error: `${(e as Error).message.slice(0, 140)} — ${now.toISOString()}` };
+      console.warn(`[where-to-buy] Bright Data's cost was not read: ${(e as Error).message}`);
+    }
+    changed = true;
+  }
+  // The limit: by what is spent — or, with the cost unread for a day, by how near it already stood.
+  const blind = Boolean(b.at) && old(b.at, BD_BLIND_MS);
+  const near = b.spent >= b.limit - BD_SAFETY_USD - 3 * (b.passUsd ?? BD_PASS_DAY_USD);
+  const stop = b.spent >= b.limit - BD_SAFETY_USD || (blind && near);
+  const stopAsked = b.spent >= b.limit;
+  if (stop !== b.stop || stopAsked !== b.stopAsked) {
+    if (stop && !b.stop) {
+      await logBudget(`Where to Buy: the month's page-reading limit is reached (${b.spent} of ${b.limit} USD on Bright Data). The automatic reads through it stop until the 1st.`, { month, spent: b.spent, limit: b.limit, unlocker: b.unlocker, scrapers: b.scrapers, blind });
+    }
+    b = { ...b, stop, stopAsked };
+    changed = true;
+  }
+  if (opts.plan) {
+    const planned = await bdPlanDay(now, b).catch((e) => { console.warn(`[where-to-buy] the day's plan failed: ${(e as Error).message}`); return null; });
+    if (planned) { b = planned; changed = true; }
+  }
+  if (changed) await saveBudget(b).catch((e) => console.warn(`[where-to-buy] Bright Data's budget was not saved: ${(e as Error).message}`));
+  bdBudget = b;
+  return b;
+}
+
+/** What a day with a full read and a day without one cost lately (Bright Data's own daily figures), else the first guesses. */
+function bdDayCosts(days: Record<string, BdDay>): { passUsd: number; offUsd: number } {
+  const known = Object.entries(days).filter(([, d]) => typeof d.usd === "number").sort(([a], [z]) => a.localeCompare(z));
+  const of = (pass: boolean) => known.filter(([, d]) => d.pass === pass).map(([, d]) => d.usd as number).slice(-5);
+  const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+  const [passes, offs] = [of(true), of(false)];
+  return {
+    passUsd: passes.length >= 2 ? round2(clamp(medianOf(passes)!, 5, 20)) : BD_PASS_DAY_USD,
+    offUsd: offs.length >= 2 ? round2(clamp(medianOf(offs)!, 0.5, 6)) : BD_OFF_DAY_USD,
+  };
+}
+/** The weekdays the money left pays a full read for, from `today` to the end of its month, and what each choice would take. */
+function bdWeekdaysFor(today: string, left: number, passUsd: number, offUsd: number): { weekdays: number[]; days: number; everyWeekday: number } {
+  const rest: string[] = [];
+  for (let d = today; d.slice(0, 7) === today.slice(0, 7); d = shiftDay(d, 1)) rest.push(d);
+  const costOf = (weekdays: number[]) => rest.reduce((a, d) => a + (weekdays.includes(weekdayOf(d)) ? passUsd : offUsd), 0);
+  return { weekdays: BD_TIERS.find((t) => costOf(t) <= left) ?? [], days: rest.length, everyWeekday: round2(costOf(BD_TIERS[0])) };
+}
+
+/**
+ * The day's plan, once a day from 1 AM Eastern (null: already made, or too
+ * early): whether today's full read fits the month, and — on a weekday it does
+ * not — its links put off and the ones that need attention made due.
+ */
+async function bdPlanDay(now: Date, b: BdBudget): Promise<BdBudget | null> {
+  const e = eastern(now);
+  if (e.hour < PASS_HOUR || b.day === e.day) return null;
+  const days = { ...b.days };
+  // Yesterday's cost, as Bright Data billed it (its days are UTC's: a read that begins at 1 AM Eastern falls whole in one).
+  const yesterday = shiftDay(e.day, -1);
+  if (days[yesterday] && days[yesterday].usd === null && BRIGHTDATA_API_TOKEN) {
+    try {
+      const cost = Number((await zoneCosts(`&from=${yesterday}&to=${yesterday}`)).custom?.cost);
+      if (Number.isFinite(cost) && cost >= 0) days[yesterday] = { ...days[yesterday], usd: round2(cost) };
+    } catch { /* stays unknown: that day is left out of the medians */ }
+  }
+  const { passUsd, offUsd } = bdDayCosts(days);
+  const left = round2(b.limit - BD_SAFETY_USD - b.spent);
+  const fit = bdWeekdaysFor(e.day, left, passUsd, offUsd);
+  const weekday = PASS_WEEKDAYS.includes(e.weekday);
+  const pass = weekday && !b.stop && fit.weekdays.includes(e.weekday);
+  const why = b.stop ? `the month's limit is reached: ${b.spent} of ${b.limit} USD spent`
+    : fit.weekdays.length === BD_TIERS[0].length ? null
+    : `${left} USD are left for ${fit.days} day${fit.days === 1 ? "" : "s"} and a full read every weekday would take ${fit.everyWeekday}`;
+  days[e.day] = { usd: null, pass };
+  const planned: BdBudget = {
+    ...b, day: e.day, pass, weekdays: fit.weekdays, why, passUsd, offUsd, attention: null, deferred: null,
+    days: Object.fromEntries(Object.entries(days).sort(([a], [z]) => a.localeCompare(z)).slice(-14)),
+  };
+  // A weekday whose full read is dropped: its links wait for the next one, and
+  // the ones that need attention are read (not at the limit: nothing is then).
+  if (weekday && !pass) {
+    planned.deferred = await deferPass(now);
+    if (!b.stop) {
+      const read = await attentionReread(DAILY_PLAN, { passSkipped: true, silent: true }).catch((err) => { console.warn(`[where-to-buy] the links that need attention were not made due: ${(err as Error).message}`); return null; });
+      planned.attention = read ? { pages: read.pages, rows: read.rows } : null;
+    }
+    await logBudget(
+      `Where to Buy: no full read through Bright Data today — ${why}. ${b.stop ? "Nothing is read through it until the 1st." : `Of its stores, the links that need attention are read (${planned.attention?.pages ?? 0} pages) and the others wait for the next read.`} The stores the PIM opens by itself are read as usual.`,
+      { day: e.day, spent: b.spent, limit: b.limit, left, passUsd, offUsd, weekdays: fit.weekdays, deferred: planned.deferred, attention: planned.attention },
+    );
+  }
+  console.log(`[where-to-buy] ${e.day}: ${pass ? "full read" : weekday ? "no full read" : "weekend"} — ${b.spent} of ${b.limit} USD spent${why ? ` (${why})` : ""}`);
+  return planned;
+}
+
+// A weekday without its full read: every link of the stores Bright Data reads
+// (BD_PASS_RETAILERS) that is due with an answer of its own — not one never
+// verified yet, nor one in the middle of its retries or with a page on its
+// way — waits for the next read. The stores that cost Bright Data nothing are
+// not touched: the ones the PIM opens by itself are read that day like any
+// other, and BB&B and Overstock keep their own days on ScraperAPI's credits.
+async function deferPass(now: Date): Promise<number> {
+  const due = `url=not.is.null&verdict=in.(ok,broken)&fail_count=eq.0&job_id=is.null&next_check_at=lte.${now.toISOString()}&retailer=${inList(BD_PASS_RETAILERS)}`;
+  const rows = await countRows(due);
+  if (rows) await rest(`where_to_buy_links?${due}`, { method: "PATCH", body: JSON.stringify({ next_check_at: nextPassAt(now) }) });
+  return rows;
+}
+
+// ---------------------------------------------------------------- the day's read, store by store
+// How whole a day's read is (user, 2026-12-03: "haz que las lecturas se hagan
+// perfectas … y completas, asegurándonos de leer todos los MKs"). Until that
+// day nothing said it: a store left half read showed only as rows whose miss
+// counter had grown, found by whoever went looking. passReport counts, for
+// each store, its addresses and how many have their answer since the day's
+// read began (1 AM Eastern) — a verdict written, a sign counted or a page
+// read —, how many still have a page on its way, how many have only misses,
+// and what was said most often for those (where_to_buy_misses). One statement
+// in the database does the counting (where_to_buy_read_status). A store is
+// `short` when PASS_SHORT_SHARE of its addresses, and at least PASS_SHORT_MIN,
+// have no answer.
+//   - Mode "pass-report" gives the count as it stands, to whoever may call.
+//   - The first chain keeps the day's own copy twice, at PASS_REPORT_HOURS —
+//     the morning's state before the team's day, and the day's once the
+//     retries are over — in app_settings.where_to_buy_pass_report (ten days),
+//     and writes the Activity Log when a store is short: that is where a read
+//     that was not whole is found without looking for it. No screen shows it.
+const PASS_REPORT_KEY = "where_to_buy_pass_report";
+const PASS_REPORT_HOURS = [8, 18]; // Eastern
+const PASS_SHORT_SHARE = 0.03;
+const PASS_SHORT_MIN = 5;
+interface PassStore { addresses: number; read: number; unread: number; onTheirWay: number; missed: number; neverVerified: number; expected: boolean; said?: string }
+interface PassReport {
+  day: string; at: string; since: string; fullRead: boolean | null;
+  addresses: number; read: number; unread: number; whole: boolean; short: string[];
+  spent: number | null; limit: number | null;
+  stores: Record<string, PassStore>;
+}
+const storeLabel = (key: string): string =>
+  (wtbRetailer(key) as { label?: string } | null)?.label ?? (PAGE_STORES as Array<{ key: string; label?: string }>).find((s) => s.key === key)?.label ?? key;
+async function passReport(now = new Date()): Promise<PassReport> {
+  const e = eastern(now);
+  const since = easternAt(e.day, PASS_HOUR);
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/where_to_buy_read_status`, {
+    method: "POST",
+    headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ p_since: since.toISOString() }),
+  });
+  if (!r.ok) throw new Error(`the day's read could not be counted (${r.status}): ${(await r.text()).slice(0, 160)}`);
+  const rows = await r.json() as Array<{ retailer: string; addresses: number; answered: number; waiting: number; missed: number; never_verified: number }>;
+  const misses = ((await rest<Array<{ value: Record<string, Record<string, Record<string, number>>> | null }>>(`app_settings?select=value&key=eq.${MISSES_KEY}`).catch(() => []))[0]?.value ?? {})[e.day] ?? {};
+  // Today's plan, when the day has one: on a weekday whose full read the month's limit dropped, the stores
+  // Bright Data reads are not expected whole (their links wait: deferPass); the others are, as on any day.
+  const fullRead = bdBudget?.day === e.day ? bdBudget.pass : null;
+  const stores: Record<string, PassStore> = {};
+  const short: string[] = [];
+  let addresses = 0, read = 0;
+  for (const row of [...rows].sort((a, z) => a.retailer.localeCompare(z.retailer))) {
+    const expected = passWeekdays(row.retailer).includes(e.weekday) && !(fullRead === false && BD_PASS_RETAILERS.includes(row.retailer));
+    const unread = Number(row.addresses) - Number(row.answered);
+    const said = Object.entries(misses[row.retailer] ?? {}).sort((a, z) => z[1] - a[1])[0]?.[0];
+    stores[row.retailer] = {
+      addresses: Number(row.addresses), read: Number(row.answered), unread, onTheirWay: Number(row.waiting), missed: Number(row.missed),
+      neverVerified: Number(row.never_verified), expected, ...(unread > 0 && said ? { said } : {}),
+    };
+    if (!expected) continue;
+    addresses += Number(row.addresses);
+    read += Number(row.answered);
+    if (unread >= Math.max(PASS_SHORT_MIN, Math.ceil(Number(row.addresses) * PASS_SHORT_SHARE))) short.push(row.retailer);
+  }
+  return {
+    day: e.day, at: now.toISOString(), since: since.toISOString(), fullRead,
+    addresses, read, unread: addresses - read, whole: addresses === read, short,
+    spent: bdBudget?.spent ?? null, limit: bdBudget?.limit ?? null, stores,
+  };
+}
+// The day's own copy, kept at PASS_REPORT_HOURS by the first chain (null: nothing to keep now).
+async function keepPassReport(budget: BdBudget): Promise<PassReport | null> {
+  const e = eastern(new Date());
+  const hour = [...PASS_REPORT_HOURS].reverse().find((h) => e.hour >= h);
+  if (hour === undefined || !PASS_WEEKDAYS.includes(e.weekday) || budget.reported === `${e.day}@${hour}`) return null;
+  const label = hour === PASS_REPORT_HOURS[0] ? "morning" : "day";
+  const saved = (await rest<Array<{ value: Record<string, Record<string, PassReport>> | null }>>(`app_settings?select=value&key=eq.${PASS_REPORT_KEY}`))[0]?.value ?? {};
+  const post = (key: string, value: unknown) => rest("app_settings?on_conflict=key", {
+    method: "POST",
+    headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify({ key, value, updated_at: new Date().toISOString() }),
+  });
+  // The budget's own row says which copy was kept, so the other calls of the day need not look
+  // (read again first: a call may have saved a newer cost meanwhile).
+  const mark = async () => {
+    const current = (await rest<Array<{ value: BdBudget | null }>>(`app_settings?select=value&key=eq.${BD_BUDGET_KEY}`))[0]?.value ?? budget;
+    await post(BD_BUDGET_KEY, { ...current, reported: `${e.day}@${hour}` });
+    if (bdBudget) bdBudget = { ...bdBudget, reported: `${e.day}@${hour}` };
+  };
+  // Already kept, and only its mark was lost (the second chain saved its own copy of the budget in between).
+  if (saved[e.day]?.[label]) { await mark(); return null; }
+  const report = await passReport();
+  const days = { ...saved, [report.day]: { ...(saved[report.day] ?? {}), [label]: report } };
+  await post(PASS_REPORT_KEY, Object.fromEntries(Object.entries(days).sort(([a], [z]) => a.localeCompare(z)).slice(-10)));
+  await mark();
+  if (report.short.length) {
+    const lines = report.short.map((k) => { const s = report.stores[k]; return `${storeLabel(k)} ${s.read} of ${s.addresses}${s.said ? ` (${s.said})` : ""}`; });
+    await logBudget(
+      `Where to Buy: ${label === "morning" ? "this morning's read is not whole yet" : "today's read ended without every link"} — ${lines.join("; ")}. ${label === "morning" ? "The links without an answer are tried again through the day." : "They are read again at the next read."}`,
+      { day: report.day, label, addresses: report.addresses, read: report.read, short: Object.fromEntries(report.short.map((k) => [k, report.stores[k]])) },
+    );
+  }
+  console.log(`[where-to-buy] ${report.day} ${label}: ${report.read} of ${report.addresses} addresses read${report.short.length ? ` — short: ${report.short.join(", ")}` : ""}`);
+  return report;
 }
 
 // The server's own probe reads these stores' pages without their price
@@ -1782,6 +2225,7 @@ async function checkRow(row: DueRow, deadline: number, later: LaterMode = "never
   const misses: string[] = [];
   let last: Outcome = { kind: "none", note: "not tried" };
   let provisional: Outcome | null = null;
+  let held: Outcome | null = null; // Bright Data was not asked (the month's limit) and the route went on
   for (const m of triesInOrder(routeFor(row.retailer, row.host ?? ""), row.fail_count ?? 0)) {
     // A store's scraper is no step of a link's own turn: it takes its links
     // as one batch (toScraper, checkScrapers).
@@ -1795,7 +2239,7 @@ async function checkRow(row: DueRow, deadline: number, later: LaterMode = "never
       // call the first five or six were read and the others missed — 20 of
       // Walmart USA's 59 in the first 10 AM read (2026-11-27), each then
       // waiting hours, or for its next pass.
-      if (m === "brightdata" && later !== "never" && (misses.length || provisional) && BRIGHTDATA_API_TOKEN) {
+      if (m === "brightdata" && later !== "never" && (misses.length || provisional) && BRIGHTDATA_API_TOKEN && !bdHeld(row)) {
         const asked = await askLater(row);
         if (asked) return asked;
       }
@@ -1818,18 +2262,26 @@ async function checkRow(row: DueRow, deadline: number, later: LaterMode = "never
         o.page = readProductPage(p.body, row.retailer, row.url);
         if (PRICE_BLIND.has(row.retailer)) o.priceBlind = true;
       }
-    } else if (m === "brightdata") o = await viaBrightData(row, deadline, later);
-    else o = await viaScraperApi(row, deadline);
+    } else if (m === "brightdata") {
+      o = await viaBrightData(row, deadline, later);
+      // At the month's limit Bright Data is not asked: a store ScraperAPI
+      // opens on its own credits (BB&B) goes on there; any other waits.
+      if (o.kind === "later" && o.note === BD_LIMIT_NOTE && SCRAPERAPI_FIRST.has(row.retailer) && routeFor(row.retailer, row.host ?? "").includes("scraperapi")) { held ??= o; continue; }
+    } else o = await viaScraperApi(row, deadline);
     if (o.kind === "soft") { provisional ??= o; misses.push(`${METHOD_LABEL[m]}: ${o.note ?? "no product"}`); continue; }
     if (o.kind !== "none") return o;
     misses.push(`${METHOD_LABEL[m]}: ${o.note ?? "no answer"}`);
     last = o;
   }
-  return provisional ?? { ...last, note: misses.join(" · ") };
+  return provisional ?? (held && !misses.length ? held : { ...last, note: misses.join(" · ") });
 }
 
 // ---------------------------------------------------------------- check
-interface DueRow { id: string; sku: string; url: string; host: string | null; retailer: string; verdict: string; note: string | null; fail_count: number; signal_count: number; signal_at: string | null; job_id: string | null; job_at: string | null; sku_check?: string | null; in_stock?: boolean | null; site?: string }
+// `asked`, `known`, `record` are set by the call, not read from the table: a
+// person (or a caller that names the products) wants the link read now; every
+// row of the address is an OK link whose page showed the product (a confirmed
+// match); and this turn asks for the product's record too (Rona, ronaByService).
+interface DueRow { id: string; sku: string; url: string; host: string | null; retailer: string; verdict: string; note: string | null; fail_count: number; signal_count: number; signal_at: string | null; job_id: string | null; job_at: string | null; sku_check?: string | null; in_stock?: boolean | null; site?: string; asked?: boolean; known?: boolean; record?: boolean }
 const DUE_COLUMNS = "id,site,sku,url,host,retailer,verdict,note,fail_count,signal_count,signal_at,job_id,job_at,sku_check,in_stock";
 // The title of the page names the SKU: it is that product's page.
 const titleNamesSku = (o: Outcome, sku: string) => Boolean(o.title) && skuPattern(sku).test(o.title ?? "");
@@ -1872,6 +2324,8 @@ function judgedFor(row: DueRow, o: Outcome, catalog: ReturnType<typeof pimCatalo
     }
   }
   if (o.kind !== "ok" || o.page === undefined) return o;
+  // A price and a stock alone (Rona between two reads of its record): the row keeps the model check it has.
+  if (o.priceOnly) return o;
   if (o.page === null) {
     // Not when the page's own title names the SKU (a product page the reader
     // did not understand), nor on a page the server's probe reads in part.
@@ -2026,6 +2480,8 @@ function readingFor(o: Judged, now: string): Partial<Reading> {
   if (o.soldOut) return { ...NO_READING, in_stock: false, read_at: now };
   if (o.page === undefined) return o.kind === "broken" ? NO_READING : {};
   if (!o.page) return o.priceBlind ? {} : { ...NO_READING, read_at: now };
+  // The price and the stock alone: the model, the reviews and the page's note stay as the last full read left them.
+  if (o.priceOnly) return { price: o.page.price, was_price: o.page.wasPrice, currency: o.page.currency, in_stock: o.page.inStock, read_at: now };
   const model = {
     page_model: o.check?.model ?? o.page.ids[0] ?? null, page_item_id: o.page.itemId, sku_check: o.check?.check ?? null, page_note: o.page.note,
     page_options: o.page.optionLinks?.length ? o.page.optionLinks : null,
@@ -2053,8 +2509,8 @@ function patchFor(row: DueRow, o: Judged, now: string, stock: OwnStock = new Map
   const clearJob = { job_id: null, job_at: null };
   const reading = readingFor(o, now);
   if (STOCK_ON_DRAWN_PAGE.has(row.retailer) && o.page && !o.soldOut && reading.in_stock === null) delete reading.in_stock;
-  // An answered link is due again at the next pass (Monday, Wednesday or
-  // Friday from 1 AM Eastern) — a sold-out one too, so it comes back on the
+  // An answered link is due again at the next pass (the next weekday from
+  // 1 AM Eastern) — a sold-out one too, so it comes back on the
   // first pass that finds the product in stock.
   const verdictPatch = (verdict: "ok" | "broken", note: string | null, signals: number) => ({
     verdict, note, http_status: o.status ?? null, final_url: verdict === "broken" ? o.finalUrl ?? null : null,
@@ -2093,8 +2549,9 @@ function patchFor(row: DueRow, o: Judged, now: string, stock: OwnStock = new Map
     case "none": {
       const fails = row.fail_count + 1;
       // A link never verified yet is tried again on any day; one with an
-      // answer later the same pass day, else at the next pass.
-      const retry = new Date(Date.now() + Math.min(RETRY_HOURS * fails, 24) * 3600e3);
+      // answer later the same pass day (20 minutes, 40, an hour, two, then
+      // every few hours: retryAfterMs), else at the next pass.
+      const retry = new Date(Date.now() + retryAfterMs(fails));
       // BB&B: Bright Data's failure uses up the call, and an odd count means
       // the next try starts with ScraperAPI, which opens those pages in ~5 s.
       // It goes in 10 minutes, not hours (user, 2026-11-09: since 5 AM that day
@@ -2126,7 +2583,8 @@ function patchFor(row: DueRow, o: Judged, now: string, stock: OwnStock = new Map
       ...(row.verdict === "pending" ? { note: isLaterJob(o.jobId) ? "Not verified yet — the page was asked for, its answer comes in a few minutes" : `Opening through Bright Data's ${SCRAPERS[row.retailer]?.label ?? ""} scraper (takes a few minutes)` } : {}),
     };
     case "waiting": return { next_check_at: at(o.via === "brightdata" ? LATER_LOOK_MS : 20 * 60e3) };
-    case "later": return { next_check_at: o.via === "brightdata" ? at(5 * 60e3) : now };
+    // Put off: until the moment the outcome names (the month's limit: the next read), else for five minutes, or to the next call.
+    case "later": return { next_check_at: o.until ?? (o.via === "brightdata" ? at(5 * 60e3) : now) };
   }
   return null;
 }
@@ -2140,6 +2598,17 @@ const dueFilter = () => `url=not.is.null&verdict=not.in.(missing,manual)&or=(nex
 // account's verification, 2026-10-20; links never verified first), and the
 // links the server opens itself (fast, free).
 const UNLOCKER_RETAILERS = Object.entries(ROUTES).filter(([, r]) => r[0] !== "direct" && r[0] !== "scraper").map(([k]) => k);
+// The stores only Bright Data reads — its unlocker, or one of its scrapers —
+// whose links wait at the month's limit (bdHeld). Not the ones ScraperAPI
+// opens on its own credits: those go on there.
+const BD_READ_RETAILERS = [...new Set([...UNLOCKER_RETAILERS, ...Object.keys(SCRAPERS)])].filter((r) => !SCRAPERAPI_FIRST.has(r) && !PASS_WEEKDAYS_FOR[r]);
+// The stores whose full read is Bright Data's money: those, and the ones the
+// server's own probe is turned away from, whose pages the unlocker ends up
+// opening (Walmart). They are the ones that lose a weekday's read when the
+// month's limit drops it (deferPass); every other store — the ones the PIM
+// opens by itself, and BB&B / Overstock on ScraperAPI's credits — keeps its
+// read on such a day.
+const BD_PASS_RETAILERS = [...new Set([...BD_READ_RETAILERS, ...[...BOT_PRONE].filter((r) => !SCRAPERAPI_FIRST.has(r) && !PASS_WEEKDAYS_FOR[r])])];
 const SCRAPER_POOL = 1000; // rows (both sites) read before the turn filter; each store goes as one scraper job
 const UNLOCKER_BATCH = 72;
 // The server's own probe: 50 rows a call (2026-10-22). A call has a fixed
@@ -2274,6 +2743,21 @@ async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean;
   if (!opts.skus?.length) twoChains = split;
   const mine = (retailers: string[]) => (split ? retailers.filter((r) => laneOf(r) === lane) : retailers);
   const mineOnly = split ? `&retailer=${lane === "b" ? "" : "not."}${inList([...LANE_B])}` : "";
+  // Named products: their links are wanted now (toScraper's `asked`).
+  const asked = Boolean(opts.skus?.length);
+  // Bright Data's month (bdBudgetNow): what is spent, and — for a call of the
+  // chains, the first one of the day from 1 AM — whether today's full read
+  // fits the limit. It comes before the pools are read: a weekday whose read
+  // is dropped has its links put off first.
+  const budget = await bdBudgetNow({ plan: !asked });
+  // At the limit the links Bright Data reads wait for their next read, in one
+  // statement: one by one they would only be taken and put off, 72 a call.
+  if (!asked && budget.stop && mine(BD_READ_RETAILERS).length) {
+    await rest(`where_to_buy_links?${dueFilter()}&retailer=${inList(mine(BD_READ_RETAILERS))}&job_id=is.null`, { method: "PATCH", body: JSON.stringify({ next_check_at: nextPassAt() }) })
+      .catch((e) => console.warn(`[where-to-buy] the links were not put off at the limit: ${(e as Error).message}`));
+  }
+  // The day's read, store by store: its copy is kept twice a day (keepPassReport), by the first chain.
+  if (!asked && lane === "a") await keepPassReport(budget).catch((e) => console.warn(`[where-to-buy] the day's read was not counted: ${(e as Error).message}`));
   // Due rows beyond a batch (or a host's share of it) wait for the next call.
   let leftDue = false;
   const pool = async (filter: string, order: string, depth: number, perHost: number, total: number) => {
@@ -2282,8 +2766,6 @@ async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean;
     if (taken.length < due.length) leftDue = true;
     return taken;
   };
-  // Named products: their links are wanted now (toScraper's `asked`).
-  const asked = Boolean(opts.skus?.length);
   const scraperTurn = (r: DueRow) => toScraper(r, asked);
   // The pages asked of the unlocker earlier, the oldest first: collecting one
   // takes no lane of its store, so they are a pool of their own and the two
@@ -2325,6 +2807,17 @@ async function check(opts: { limit?: number; skus?: string[]; dueOnly?: boolean;
   const sameUrl = new Map<string, DueRow[]>();
   for (const r of rows) { if (!sameUrl.has(r.url)) sameUrl.set(r.url, []); sameUrl.get(r.url)!.push(r); }
   const leads = [...sameUrl.values()].map((list) => list.find((r) => r.job_id) ?? list[0]);
+  // What the turn of each address knows beyond its row: a person asked for it
+  // (bdHeld: such a read stops at the month's limit itself), and — Rona — that
+  // every row of the address stands OK on a confirmed match, so the price
+  // alone is a reading, and whether today its record is asked too (ronaByService).
+  const recordDay = asked || eastern(new Date()).weekday === RONA_RECORD_WEEKDAY;
+  for (const lead of leads) {
+    if (asked) lead.asked = true;
+    if (lead.retailer !== "rona") continue;
+    lead.known = sameUrl.get(lead.url)!.every((r) => r.verdict === "ok" && r.sku_check === "match");
+    lead.record = recordDay;
+  }
 
   // One queue per host. Sites read through an unlocker take 3 lanes (the
   // service spreads them over its own addresses); the server's own probe
@@ -2795,8 +3288,8 @@ async function problemReread(opts: { dryRun?: boolean } = {}) {
 //     USA = Atlanta). With none there is nothing to sell there, and the link
 //     waits for its pass. A product Odoo does not track has no stock figure:
 //     it is read, never taken as 0;
-//   - an OK link in stock keeps its passes (Monday, Wednesday, Friday; BB&B
-//     and Overstock Monday and Friday).
+//   - an OK link in stock keeps its passes (Monday to Friday since
+//     2026-12-03; BB&B and Overstock Monday, Wednesday and Friday).
 // Mode "daily-reread" (cron where-to-buy-daily-reread, 1 AM Eastern, when a
 // pass would start): those links are made due on every day that is NOT a pass
 // day of their store — on a pass day they are due anyway —, and the usual
@@ -2852,7 +3345,14 @@ const MIDDAY_PLAN: AttentionPlan = { key: MIDDAY_REREAD_KEY, label: "midday read
 const dailyReread = (opts: { dryRun?: boolean; asOf?: string } = {}) => attentionReread(DAILY_PLAN, opts);
 const middayReread = (opts: { dryRun?: boolean } = {}) => attentionReread(MIDDAY_PLAN, opts);
 
-async function attentionReread(plan: AttentionPlan, opts: { dryRun?: boolean; asOf?: string } = {}) {
+// `passSkipped`: today is a weekday whose full read the month's Bright Data
+// limit dropped (bdPlanDay) — the stores that lost it (BD_PASS_RETAILERS,
+// whose links deferPass just put off) are read as on a day without one. Every
+// other store is left to its own turn: one whose pass day it is keeps its
+// full read, and one whose pass day it is not was taken by the 1 AM job's own
+// run. `silent`: the day's report is not written (the plan keeps its own
+// count).
+async function attentionReread(plan: AttentionPlan, opts: { dryRun?: boolean; asOf?: string; passSkipped?: boolean; silent?: boolean } = {}) {
   const started = new Date();
   const now = started.toISOString();
   const recent = new Date(started.getTime() - plan.freshMs).toISOString();
@@ -2875,7 +3375,8 @@ async function attentionReread(plan: AttentionPlan, opts: { dryRun?: boolean; as
       if (units !== undefined && nothingToSell(r.retailer, units)) { leftOut.no_stock_of_ours += 1; continue; }
     }
     if (!plan.scraperApiStores && SCRAPERAPI_FIRST.has(r.retailer)) { leftOut.scraperapi_store += 1; continue; }
-    if (!plan.onPassDays && passWeekdays(r.retailer).includes(weekday)) { leftOut.pass_day += 1; continue; }
+    const passDay = passWeekdays(r.retailer).includes(weekday);
+    if (opts.passSkipped ? !(passDay && BD_PASS_RETAILERS.includes(r.retailer)) : !plan.onPassDays && passDay) { leftOut.pass_day += 1; continue; }
     if (!opts.asOf && (!r.next_check_at || r.next_check_at <= now)) { leftOut.already_due += 1; continue; }
     if (!opts.asOf && r.checked_at && r.checked_at > recent) { leftOut.just_read += 1; continue; }
     due.push(r);
@@ -2901,7 +3402,7 @@ async function attentionReread(plan: AttentionPlan, opts: { dryRun?: boolean; as
     broken: total("broken"), wrong: total("wrong"), other_finish: total("other_finish"), sold_out_we_have: total("sold_out"),
     scraperCredits: credits, stores, leftOut,
   };
-  if (!opts.dryRun) {
+  if (!opts.dryRun && !opts.silent) {
     await rest("app_settings?on_conflict=key", {
       method: "POST",
       headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
@@ -3334,9 +3835,10 @@ async function suggest(opts: { build?: boolean; dryRun?: boolean } = {}) {
   if (build) {
     await rest("app_settings?on_conflict=key", { method: "POST", headers: { Prefer: "resolution=merge-duplicates,return=minimal" }, body: JSON.stringify({ key: SUGGEST_KEY, value: { built_at: new Date().toISOString(), last: built }, updated_at: new Date().toISOString() }) });
   }
-  // Candidates are opened on the check days (Monday, Wednesday, Friday from
-  // 1 AM Eastern), as the links themselves.
-  const verified = inPass(new Date()) ? await verifySuggestions(deadline) : null;
+  // Candidates are opened on the check days (Monday to Friday from 1 AM
+  // Eastern), as the links themselves — not at the month's Bright Data limit.
+  const budget = await bdBudgetNow();
+  const verified = inPass(new Date()) && !budget.stop ? await verifySuggestions(deadline) : null;
   return { built, verified, ms: Date.now() - started };
 }
 
@@ -3656,12 +4158,12 @@ Deno.serve(async (req) => {
       return json({ ok: true, ...(await dealReread({ asOf: body.asOf, run, dryRun: body.dryRun === true })) });
     }
     if (mode === "problem-reread") {
-      // The cron fires at 14:00 and 15:00 UTC on Monday, Wednesday and Friday;
-      // the call at 10 AM Eastern (EDT or EST) runs. A dry run only counts.
+      // The cron fires at 14:00 and 15:00 UTC from Monday to Friday; the call
+      // at 10 AM Eastern (EDT or EST) runs. A dry run only counts.
       const dryRun = body.dryRun === true;
       const e = eastern(new Date());
       if (kind === "cron" && !dryRun && body.force !== true && (e.hour !== PROBLEM_REREAD_HOUR || !PASS_WEEKDAYS.includes(e.weekday))) {
-        return json({ ok: true, skipped: "runs at 10 AM Eastern on Monday, Wednesday and Friday" });
+        return json({ ok: true, skipped: "runs at 10 AM Eastern from Monday to Friday" });
       }
       if (!dryRun && !(await maySpend(kind, req))) return json({ error: "Only admins and editors can have the store pages read again" }, 403);
       return json({ ok: true, ...(await problemReread({ dryRun })) });
@@ -3698,6 +4200,10 @@ Deno.serve(async (req) => {
       if (!known) return json({ error: "retailer: a store of the Where to Buy list or one read from its pages is required" }, 400);
       const skus = Array.isArray(body.skus) ? [...new Set<string>(body.skus.map((s: unknown) => String(s).trim()).filter(Boolean))].slice(0, REREAD_MAX) : [];
       if (!skus.length) return json({ error: "skus[] is required" }, 400);
+      // A store Bright Data reads, with the month's limit reached: said in words, not as a read that never answers.
+      if (BD_PASS_RETAILERS.includes(retailer) && (await bdBudgetNow()).stopAsked) {
+        return json({ error: "The month's limit of page reads is reached. This store's pages are read again next month." }, 429);
+      }
       const result = await check({ skus, retailer });
       const links = result.links ?? [];
       // One product's page, read: how long it took from the person's click
@@ -3710,10 +4216,16 @@ Deno.serve(async (req) => {
       return json({ ok: true, retailer, checked: result.checked, byKind: result.byKind, ms: result.ms, links });
     }
     if (mode === "suggest") return json({ ok: true, ...(await suggest({ build: body.build === true, dryRun: body.dryRun === true })) });
-    // ScraperAPI's credits and today's allowance (reads the account; spends nothing).
+    // ScraperAPI's credits and today's allowance, and Bright Data's month (reads the accounts; spends nothing).
     if (mode === "budget") {
       await refreshScraperCredits();
-      return json({ ok: true, credits: scraperApi.credits, floor: scraperApi.floor, usable_today: Math.max(0, scraperApi.credits - scraperApi.floor), budget: scraperApi.budget });
+      const brightData = await bdBudgetNow({ fresh: body.fresh === true });
+      return json({ ok: true, credits: scraperApi.credits, floor: scraperApi.floor, usable_today: Math.max(0, scraperApi.credits - scraperApi.floor), budget: scraperApi.budget, brightData });
+    }
+    // How whole today's read is, store by store (reads only).
+    if (mode === "pass-report") {
+      await bdBudgetNow();
+      return json({ ok: true, ...(await passReport()) });
     }
     // The publish queue on its own (cron every 5 minutes): a check call that
     // spends its whole budget on pages leaves no time to write the Stylish
