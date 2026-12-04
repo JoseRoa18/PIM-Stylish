@@ -36,7 +36,11 @@ export default function AssistantPanel({ open }) {
         // Escape closes the panel — unless a dialog opened from it is the one answering.
         if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('[role="dialog"][aria-modal="true"]:not(#app-sidebar)')) close();
       }}
-      className="fixed top-16 right-0 bottom-0 z-30 w-full sm:w-[440px] bg-surface border-l border-outline-variant shadow-xl"
+      // z-[32]: over whatever a page pins (z-30 at the most: the EOS ScoreCard's controls, the catalog's bulk
+      // bar) and under the top bar (z-[35]), whose menus open over the panel. At z-30 the panel shared the level
+      // of the ScoreCard's pinned controls, which come later in the page and were drawn OVER it — tabs, counters
+      // and buttons across the conversation (user, 2026-12-04: "se solapa con el asistente").
+      className="fixed top-16 right-0 bottom-0 z-[32] w-full sm:w-[440px] bg-surface border-l border-outline-variant shadow-xl"
     >
       <AssistantChat
         variant="panel"
