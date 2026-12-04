@@ -4,7 +4,7 @@ import { Check, Copy, Pencil, Loader2, MessageSquareText } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import Dialog from '@/components/ui/Dialog';
 import { formatValue, meetsTarget, parseInput, targetLabel, toInput } from '../lib/format';
-import { sectionOf, sectionsFor } from '../lib/sections';
+import { groupsOf } from '../lib/sections';
 import { autoDescription } from '../lib/autoMetrics';
 import { addWeeks, weekDays, weekRange, weekSoFar, weekStartLabel, weekTag } from '../lib/weeks';
 import { dayLong, dayName, dayShort, dayTag, isSunday, isWeekend } from '../lib/days';
@@ -47,8 +47,7 @@ import NoteEditorDialog from './NoteEditorDialog';
 // bullets and numbers (user, 2026-12-03; NoteEditorDialog, lib/richNote.js).
 export default function ScorecardTable({ board, metrics, values, weeks, thisWeek, canWrite, isAdmin, onSave, onEditMetric, canEditTarget = null, onEditTarget = null, groups: ownGroups = null, plain = false, daily = false }) {
   // The tab's themes: a department's own, else the marketplaces' (sections.js).
-  const sections = sectionsFor(board);
-  const groups = ownGroups ?? sections.map((s) => ({ ...s, rows: metrics.filter((m) => sectionOf(m, sections) === s.key) })).filter((g) => g.rows.length);
+  const groups = ownGroups ?? groupsOf(board, metrics);
   // The column of the week in progress: the numbers so far (user, 2026-11-06).
   const runningWeek = daily ? thisWeek : addWeeks(thisWeek, 1);
   const scroller = useRef(null);

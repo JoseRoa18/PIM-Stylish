@@ -9,6 +9,7 @@ import { addWeeks, weekRange, weekTag } from '../lib/weeks';
 import ScorecardTable from './ScorecardTable';
 import TargetDialog from './TargetDialog';
 import WeekStrip, { NoMatch } from './WeekStrip';
+import WeekImageButton from './WeekImageButton';
 
 // The Company tab of the EOS ScoreCard (user, 2026-11-11): the whole company
 // in one grid, for its viewers only. Every number in it is added up from the
@@ -36,6 +37,8 @@ export default function CompanyBoard({ weeks, thisWeek, isAdmin = false, stripSl
   const view = useMemo(() => (data ? buildCompanyView({ ...data, weeks }) : null), [data, weeks]);
   const rows = useMemo(() => view?.groups.flatMap((g) => g.rows) ?? [], [view]);
   const week = judgedWeek(weeks, thisWeek);
+  // the weeks an image can be made of: the ones on show, none to come
+  const imageWeeks = useMemo(() => weeks.filter((w) => w <= addWeeks(thisWeek, 1)), [weeks, thisWeek]);
   const summary = useMemo(() => (view ? summarizeWeek(rows, view.values, week) : null), [view, rows, week]);
   // the groups with the rows the filter keeps
   const groups = useMemo(
@@ -71,7 +74,24 @@ export default function CompanyBoard({ weeks, thisWeek, isAdmin = false, stripSl
 
   return (
     <>
-      {stripSlot && createPortal(<WeekStrip summary={summary} filter={filter} onFilter={onFilter} />, stripSlot)}
+      {stripSlot && createPortal(
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <WeekStrip summary={summary} filter={filter} onFilter={onFilter} />
+          {/* one week of the company view as an image to send (user, 2026-12-04): every row, whatever the filter */}
+          {imageWeeks.length > 0 && (
+            <WeekImageButton
+              className="ml-auto"
+              title={COMPANY_BOARD.label}
+              groups={view.groups}
+              values={view.values}
+              weeks={imageWeeks}
+              thisWeek={thisWeek}
+              week={imageWeeks.includes(week) ? week : imageWeeks.at(-1)}
+            />
+          )}
+        </div>,
+        stripSlot,
+      )}
       {groups.length ? (
       <ScorecardTable
         board={COMPANY_BOARD}

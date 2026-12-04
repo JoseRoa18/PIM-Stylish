@@ -35,3 +35,9 @@ export function sectionOf(metric, sections = SECTIONS) {
   if (/sales|units sold|profitab|loss due/.test(n)) return 'sales';
   return 'catalog';
 }
+
+/** A tab's measurables under its themes, in the themes' order: [{ key, label, rows }] — the ones that hold a row. */
+export function groupsOf(board, metrics) {
+  const sections = sectionsFor(board);
+  return sections.map((s) => ({ ...s, rows: metrics.filter((m) => sectionOf(m, sections) === s.key) })).filter((g) => g.rows.length);
+}

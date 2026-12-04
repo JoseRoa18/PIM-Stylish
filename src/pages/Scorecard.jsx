@@ -11,6 +11,8 @@ import { isStatusFilter, judgedWeek, rowsWithStatus, summarizeWeek } from '@/fea
 import { computeAutoValues, isServerKey } from '@/features/scorecard/lib/autoMetrics';
 import { getRestrictedBoards, listMetrics, listPeople, listValues, refreshServerNumbers, saveAutoValues, saveValue, setMetricTarget } from '@/features/scorecard/api/scorecard';
 import ScorecardTable from '@/features/scorecard/components/ScorecardTable';
+import WeekImageButton from '@/features/scorecard/components/WeekImageButton';
+import { groupsOf } from '@/features/scorecard/lib/sections';
 import MetricDialog from '@/features/scorecard/components/MetricDialog';
 import TargetDialog from '@/features/scorecard/components/TargetDialog';
 import CompanyBoard from '@/features/scorecard/components/CompanyBoard';
@@ -274,8 +276,11 @@ export default function Scorecard() {
   // Where the Company tab draws its own strip: the pinned controls' second row.
   const [stripSlot, setStripSlot] = useState(null);
 
-  const shown = metrics?.filter((m) => !m.market || m.market === market) ?? null;
+  const shown = useMemo(() => metrics?.filter((m) => !m.market || m.market === market) ?? null, [metrics, market]);
   const autoRows = metrics?.filter((m) => m.auto_key).length ?? 0;
+  // "Week image" (user, 2026-12-04): every measurable of the tab and country, under its themes — whatever filter the grid has on.
+  const imageGroups = useMemo(() => (shown ? groupsOf(board, shown) : []), [board, shown]);
+  const imageWeeks = useMemo(() => weeks.filter((w) => w <= runningWeek), [weeks, runningWeek]);
 
   // The latest shown week at a glance — how many numbers are in, on and off
   // target — and the rows its filter keeps.
@@ -398,6 +403,18 @@ export default function Scorecard() {
                     : <RefreshCw className={cn('w-3.5 h-3.5', auto?.state === 'running' && 'animate-spin')} aria-hidden />}
                   {auto?.state === 'done' ? (auto.count ? `${auto.count} number${auto.count === 1 ? '' : 's'} updated` : 'Up to date') : 'Refresh PIM numbers'}
                 </button>
+              )}
+              {/* One week of the tab as an image to send, in the place of a screen capture (user, 2026-12-04). The last
+                  of the row: the refresh button changes its words, and this one must not move with them. */}
+              {!daily && imageGroups.length > 0 && imageWeeks.length > 0 && (
+                <WeekImageButton
+                  title={`${board.label} · ${MARKET_LABEL[market]}`}
+                  groups={imageGroups}
+                  values={values}
+                  weeks={imageWeeks}
+                  thisWeek={thisWeek}
+                  week={imageWeeks.includes(summary.week) ? summary.week : imageWeeks.at(-1)}
+                />
               )}
             </div>
           </div>
