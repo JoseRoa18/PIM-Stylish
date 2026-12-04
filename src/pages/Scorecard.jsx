@@ -121,10 +121,11 @@ export default function Scorecard() {
     return () => io.disconnect();
   }, []);
 
-  // On a phone the tab row scrolls: keep the chosen marketplace in view.
+  // On a phone a track of tabs scrolls: keep the chosen one in view — also once
+  // this person's own tabs are known, which draws the tracks again.
   useEffect(() => {
     boardTabs.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [boardKey, companyMode]);
+  }, [boardKey, companyMode, seesCompany, restricted]);
 
   // The board's measurables and the shown weeks' values. (The Company tab
   // loads its own.)
@@ -288,6 +289,63 @@ export default function Scorecard() {
   const summary = shown && !daily ? summarizeWeek(shown, values, judgedWeek(weeks, thisWeek), user?.id) : null;
   const visible = !shown ? null : daily ? shown : rowsWithStatus(shown, values, summary.week, statusFilter, justFilled.scope === fillScope ? justFilled.ids : null);
 
+  // The tabs sit in two tracks (user, 2026-12-04, with the last marketplace cut
+  // at the page's edge: "se corta la barra donde salen los marketplaces"): the
+  // company's own — Company and the departments this person sees — beside the
+  // weeks, and the marketplaces under them. In one row the thirteen did not fit
+  // the page, and the row scrolled inside itself with nothing saying so. From lg
+  // a track that still does not fit wraps instead of being cut; on a phone it
+  // scrolls inside itself, the chosen tab in view. Whoever sees only the
+  // marketplaces has the one track, with the weeks after it, as before.
+  const ownTabs = [...(seesCompany ? [COMPANY_BOARD] : []), ...departmentTabs];
+  const isChosen = (b) => (b.key === COMPANY_KEY ? companyMode : !companyMode && !waiting && b.key === boardKey);
+  const tabTrack = (label, tabs) => (
+    // 22px is half a one-line track: a pill then, a rounded box when it wraps
+    <div role="group" aria-label={label} className="flex gap-1 max-w-full overflow-x-auto scrollbar-hide rounded-[22px] bg-surface-container-low p-1 lg:flex-wrap lg:overflow-visible">
+      {tabs.map((b) => (
+        <button
+          key={b.key}
+          type="button"
+          aria-pressed={isChosen(b)}
+          onClick={() => selectBoard(b.key)}
+          className={cn('px-4 py-1.5 rounded-full text-body-md whitespace-nowrap transition-colors', isChosen(b) ? 'bg-secondary-container text-on-secondary-container font-semibold' : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high')}
+        >
+          {b.label}
+        </button>
+      ))}
+    </div>
+  );
+  // The weeks (or the days) on show, and the way through them.
+  const weekNav = daily ? (
+    <div className="flex items-center gap-1.5">
+      <button type="button" onClick={() => setEndDay((d) => addDays(d, -7))} disabled={days[0] <= FIRST_DAY} aria-label="A week earlier" title="A week earlier" className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+        <ChevronLeft className="w-4 h-4" aria-hidden />
+      </button>
+      <span className="px-2 text-body-sm text-on-surface-variant tabular-nums whitespace-nowrap">{daySpan(days[0], days.at(-1))}</span>
+      <button type="button" onClick={() => setEndDay((d) => addDays(d, 7))} disabled={endDay >= weekEndOf(today)} aria-label="A week later" title="A week later" className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+        <ChevronRight className="w-4 h-4" aria-hidden />
+      </button>
+      {endDay !== weekEndOf(today) && (
+        <button type="button" onClick={() => setEndDay(weekEndOf(today))} className="ml-1 px-3 py-1.5 rounded-full border border-outline-variant text-label-md text-on-surface hover:bg-surface-container-low transition-colors">This week</button>
+      )}
+    </div>
+    ) : (
+    <div className="flex items-center gap-1.5">
+      <button type="button" onClick={() => setEndWeek((w) => addWeeks(w, -WEEKS_SHOWN))} disabled={weeks[0] <= FIRST_WEEK} aria-label={`${WEEKS_SHOWN} weeks earlier`} title={`${WEEKS_SHOWN} weeks earlier`} className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+        <ChevronLeft className="w-4 h-4" aria-hidden />
+      </button>
+      <span className="px-2 text-body-sm text-on-surface-variant tabular-nums whitespace-nowrap">
+        {weeks.length > 1 ? `${weekTag(weeks[0])} – ${weekTag(weeks.at(-1))}` : weekTag(weeks[0])} · {spanLabel(addWeeks(weeks[0], -1), addWeeks(weeks.at(-1), -1))}
+      </span>
+      <button type="button" onClick={() => setEndWeek((w) => addWeeks(w, WEEKS_SHOWN))} disabled={endWeek >= runningWeek} aria-label={`${WEEKS_SHOWN} weeks later`} title={`${WEEKS_SHOWN} weeks later`} className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+        <ChevronRight className="w-4 h-4" aria-hidden />
+      </button>
+      {endWeek !== runningWeek && (
+        <button type="button" onClick={() => setEndWeek(runningWeek)} className="ml-1 px-3 py-1.5 rounded-full border border-outline-variant text-label-md text-on-surface hover:bg-surface-container-low transition-colors">This week</button>
+      )}
+    </div>
+  );
+
   return (
     <div style={{ '--sc-toolbar-h': `${toolbarH}px` }}>
       <header className="mb-3 flex items-end justify-between gap-4 flex-wrap">
@@ -315,59 +373,18 @@ export default function Scorecard() {
           under lg) so the table's week header pins right under it. */}
       <div ref={stickSentinel} aria-hidden className="h-px -mb-px" />
       <div ref={toolbar} className={cn('lg:sticky lg:top-0 lg:z-30 -mx-4 px-4 sm:-mx-8 sm:px-8 pt-3 pb-3 mb-3 bg-background flex flex-col gap-3 transition-shadow', stuck && 'lg:border-b lg:border-outline-variant lg:shadow-sm')}>
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div ref={boardTabs} role="group" aria-label="Scorecard" className="flex gap-1 max-w-full overflow-x-auto scrollbar-hide rounded-full bg-surface-container-low p-1">
-          {seesCompany && (
-            <button
-              type="button"
-              aria-pressed={companyMode}
-              onClick={() => selectBoard(COMPANY_KEY)}
-              className={cn('px-4 py-1.5 rounded-full text-body-md whitespace-nowrap transition-colors', companyMode ? 'bg-secondary-container text-on-secondary-container font-semibold' : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high')}
-            >
-              {COMPANY_BOARD.label}
-            </button>
-          )}
-          {/* the departments this person sees, then the marketplaces */}
-          {[...departmentTabs, ...BOARDS].map((b) => (
-            <button
-              key={b.key}
-              type="button"
-              aria-pressed={!companyMode && !waiting && b.key === boardKey}
-              onClick={() => selectBoard(b.key)}
-              className={cn('px-4 py-1.5 rounded-full text-body-md whitespace-nowrap transition-colors', !companyMode && !waiting && b.key === boardKey ? 'bg-secondary-container text-on-secondary-container font-semibold' : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high')}
-            >
-              {b.label}
-            </button>
-          ))}
-        </div>
-        {daily ? (
-        <div className="flex items-center gap-1.5">
-          <button type="button" onClick={() => setEndDay((d) => addDays(d, -7))} disabled={days[0] <= FIRST_DAY} aria-label="A week earlier" title="A week earlier" className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
-            <ChevronLeft className="w-4 h-4" aria-hidden />
-          </button>
-          <span className="px-2 text-body-sm text-on-surface-variant tabular-nums whitespace-nowrap">{daySpan(days[0], days.at(-1))}</span>
-          <button type="button" onClick={() => setEndDay((d) => addDays(d, 7))} disabled={endDay >= weekEndOf(today)} aria-label="A week later" title="A week later" className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
-            <ChevronRight className="w-4 h-4" aria-hidden />
-          </button>
-          {endDay !== weekEndOf(today) && (
-            <button type="button" onClick={() => setEndDay(weekEndOf(today))} className="ml-1 px-3 py-1.5 rounded-full border border-outline-variant text-label-md text-on-surface hover:bg-surface-container-low transition-colors">This week</button>
-          )}
-        </div>
+      <div ref={boardTabs} className="flex items-center justify-between gap-3 flex-wrap">
+        {ownTabs.length > 0 ? (
+          <>
+            {tabTrack('Company and departments', ownTabs)}
+            {weekNav}
+            <div className="w-full flex">{tabTrack('Marketplaces', BOARDS)}</div>
+          </>
         ) : (
-        <div className="flex items-center gap-1.5">
-          <button type="button" onClick={() => setEndWeek((w) => addWeeks(w, -WEEKS_SHOWN))} disabled={weeks[0] <= FIRST_WEEK} aria-label={`${WEEKS_SHOWN} weeks earlier`} title={`${WEEKS_SHOWN} weeks earlier`} className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
-            <ChevronLeft className="w-4 h-4" aria-hidden />
-          </button>
-          <span className="px-2 text-body-sm text-on-surface-variant tabular-nums whitespace-nowrap">
-            {weeks.length > 1 ? `${weekTag(weeks[0])} – ${weekTag(weeks.at(-1))}` : weekTag(weeks[0])} · {spanLabel(addWeeks(weeks[0], -1), addWeeks(weeks.at(-1), -1))}
-          </span>
-          <button type="button" onClick={() => setEndWeek((w) => addWeeks(w, WEEKS_SHOWN))} disabled={endWeek >= runningWeek} aria-label={`${WEEKS_SHOWN} weeks later`} title={`${WEEKS_SHOWN} weeks later`} className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-outline-variant text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
-            <ChevronRight className="w-4 h-4" aria-hidden />
-          </button>
-          {endWeek !== runningWeek && (
-            <button type="button" onClick={() => setEndWeek(runningWeek)} className="ml-1 px-3 py-1.5 rounded-full border border-outline-variant text-label-md text-on-surface hover:bg-surface-container-low transition-colors">This week</button>
-          )}
-        </div>
+          <>
+            {tabTrack('Marketplaces', BOARDS)}
+            {weekNav}
+          </>
         )}
       </div>
       {metrics && !companyMode && (
