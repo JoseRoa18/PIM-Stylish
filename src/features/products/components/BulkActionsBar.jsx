@@ -23,6 +23,7 @@ import ExportPurposeDialog from '@/features/templates/components/ExportPurposeDi
 import LowesMerchantDialog from '@/features/templates/components/LowesMerchantDialog';
 import RonaListingDialog from '@/features/templates/components/RonaListingDialog';
 import { ronaListingChoices } from '@/features/syndication/lib/ronaTemplates';
+import { lowesGroups } from '@/features/syndication/lib/lowesGroups';
 import { listMediaFor } from '@/features/media/api/media';
 import { startTask } from '@/lib/taskProgress';
 import { useDockClearance } from '@/components/ui/useDockClearance';
@@ -378,13 +379,14 @@ export default function BulkActionsBar({ selectedSkus, products, filteredCount =
   }
 
   // The files an export of these products will write — the same routing the
-  // exporters below use: Lowe's fills its whole set, Menards each covered
-  // category's set, the others one file per template a product resolves to.
+  // exporters below use: Lowe's fills its whole set for each kind of product
+  // (sinks, faucets, the rest), Menards each covered category's set, the others
+  // one file per template a product resolves to.
   function filesForSelection(marketplace, templates, loaded) {
     const exclusionKey = templateMarketplaceKey(marketplace);
     const kept = loaded.filter((p) => !(exclusionKey && isExcluded(p, exclusionKey)));
     if (!kept.length) return 0;
-    if (/lowe/i.test(marketplace)) return templates.length;
+    if (/lowe/i.test(marketplace)) return templates.length * lowesGroups(kept).length;
     // Beyond: one file whatever is selected (several First Cost files only when the categories ask for them).
     if (/bb&b|bbb|overstock/i.test(marketplace)) return 1;
     if (/menards/i.test(marketplace)) {
@@ -431,7 +433,8 @@ export default function BulkActionsBar({ selectedSkus, products, filteredCount =
   }
 
   // Lowe's new-item setup is a two-file package (Item Template + SOS Freight
-  // Analysis); one Lowe's template covers every category, so no grouping.
+  // Analysis). One Lowe's template covers every category; the exporter writes a
+  // copy of each file per kind of product (sinks / faucets / the rest).
   async function handleExportLowes(templates, marketplace, task, merchantEmail = '') {
     begin('export');
     try {

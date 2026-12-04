@@ -24,6 +24,7 @@ import { accessoryKind } from '@/features/templates/api/templates';
 import { channelCategory, isFaucetCategory } from '@/features/products/lib/categories';
 import { findCountry } from '@/features/products/lib/countries';
 import { getStockFor } from '@/features/pricing/api/inventory';
+import { lowesGroups } from '@/features/syndication/lib/lowesGroups';
 import { supabase } from '@/lib/supabase';
 
 // Fills the Lowe's US Item Setup template ("Core" sheet) in place.
@@ -313,10 +314,10 @@ export const LOWES_RULES = {
  * @param {string} [fileName]
  * @param {object} [task]  a taskProgress reporter (optional)
  */
-async function fillItemTemplate(templateStoragePath, products, task = null, { merchantEmail = '' } = {}) {
+async function fillItemTemplate(templateStoragePath, products, task = null, { merchantEmail = '', downloads = null } = {}) {
   if (!products?.length) throw new Error('No products to export.');
 
-  const { zip, shared } = await openTemplate(templateStoragePath, { task: task?.part(0, 0.75) });
+  const { zip, shared } = await openTemplate(templateStoragePath, { task: task?.part(0, 0.75), downloads });
   const tplPath = await sheetPathByName(zip, 'Core');
   if (!tplPath) throw new Error('The file has no "Core" sheet — is this a Lowe\'s item template?');
   const sheetXml = await zip.file(tplPath).async('string');
@@ -516,18 +517,38 @@ const freightAssortment = (p) => {
   }
 };
 
+// What a Freight file reads besides its template: who is on Wayfair (the one
+// competitive channel the PIM tracks, from its audit snapshots; its public URL
+// isn't in the API data, so that one cell stays manual) and the forecasts.
+async function freightReads(products, task = null) {
+  task?.progress(0.65, 'Reading the latest Wayfair snapshot…');
+  const { data: wfSnap } = await supabase
+    .from('channel_health')
+    .select('results')
+    .eq('channel', 'wayfair')
+    .order('run_at', { ascending: false })
+    .limit(1);
+  const onWayfair = new Set((wfSnap?.[0]?.results ?? []).map((r) => r.sku));
+
+  task?.progress(0.75, 'Reading the stock and what is on order…');
+  const forecasts = await loadForecasts(products);
+  return { onWayfair, forecasts };
+}
+
 /**
  * Fill the Lowe's SOS Drop Ship Freight Analysis template (in place).
  *
  * @param {string} templateStoragePath  path in the `templates` bucket
  * @param {Object[]} products           full product rows
- * @param {string} [fileName]
  * @param {object} [task]  a taskProgress reporter (optional)
+ * @param {{ downloads?: Map, reads?: Function }} [shared]  what the files of one
+ *   export share: the template's download and `reads(task)`, the Wayfair
+ *   snapshot and the forecasts of every product of the export, read once
  */
-async function fillFreightTemplate(templateStoragePath, products, task = null) {
+async function fillFreightTemplate(templateStoragePath, products, task = null, { downloads = null, reads = null } = {}) {
   if (!products?.length) throw new Error('No products to export.');
 
-  const { zip, shared } = await openTemplate(templateStoragePath, { task: task?.part(0, 0.6) });
+  const { zip, shared } = await openTemplate(templateStoragePath, { task: task?.part(0, 0.6), downloads });
   const tplPath = await sheetPathByName(zip, 'Item Proposal');
   if (!tplPath) throw new Error('The file has no "Item Proposal" sheet — is this the Lowe\'s SOS Freight Analysis template?');
   const sheetXml = await zip.file(tplPath).async('string');
@@ -560,19 +581,7 @@ async function fillFreightTemplate(templateStoragePath, products, task = null) {
     cells.set(colToIndex(col), buildCell(`${col}${rowNum}`, value));
   };
 
-  // Wayfair is the one competitive channel the PIM tracks (audit snapshots);
-  // its public URL isn't in the API data, so that one cell stays manual.
-  task?.progress(0.65, 'Reading the latest Wayfair snapshot…');
-  const { data: wfSnap } = await supabase
-    .from('channel_health')
-    .select('results')
-    .eq('channel', 'wayfair')
-    .order('run_at', { ascending: false })
-    .limit(1);
-  const onWayfair = new Set((wfSnap?.[0]?.results ?? []).map((r) => r.sku));
-
-  task?.progress(0.75, 'Reading the stock and what is on order…');
-  const forecasts = await loadForecasts(products);
+  const { onWayfair, forecasts } = await (reads ? reads(task) : freightReads(products, task));
 
   const cellsByRow = new Map();
   // Top block: supplier identity + division (labels sit in column A).
@@ -661,8 +670,9 @@ export async function generateLowesFreightFromTemplate(templateStoragePath, prod
 }
 
 /** What an export of the set should tell the person: where the forecast came from, what was left blank. */
-export function describeLowesExport({ forecast = null, offList = [], media = null }) {
+export function describeLowesExport({ forecast = null, offList = [], media = null, groups = [] }) {
   const notes = [];
+  if (groups.length > 1) notes.push(`Each kind of product has its own files: ${groups.map((g) => `${g.label} (${g.count})`).join(', ')}.`);
   if (forecast) notes.push(`52-week forecast: ${forecast.stock} from USA stock, ${forecast.odoo} from what is on order at Odoo's ${FORECAST_WAREHOUSE} warehouse, ${forecast.fallback} at ${FORECAST_DEFAULT}.`);
   if (forecast?.odooError) notes.push(`Odoo could not be read (${forecast.odooError}), so products without stock went at ${FORECAST_DEFAULT}.`);
   if (offList.length) notes.push(`Left blank, not on the template's lists: ${offList.slice(0, 6).join('; ')}${offList.length > 6 ? ` and ${offList.length - 6} more` : ''}.`);
@@ -728,6 +738,13 @@ async function mediaEntries(products) {
  * product's images, documents and video in Products/<SKU>/. Past ~600 MB they go
  * on in more ZIP files (_part2 and on); the two files are always in the first.
  *
+ * Each kind of product has files of its own (user, 2026-12-04; lowesGroups.js):
+ * the sinks, the faucets — kitchen and bathroom together —, anything else. A
+ * selection of one kind downloads as it always did; one of several holds a copy
+ * of every file per kind, the kind after the file's name ("… - Sinks.xlsm",
+ * "… - Faucets.xlsm"). Nothing else changes: the rows, the product files, the
+ * one ZIP.
+ *
  * @param {Object[]} templates  Lowe's template rows ({ file_name, storage_path })
  * @param {Object[]} products
  * @param {string} [baseName]
@@ -742,16 +759,31 @@ export async function generateLowesSet(templates, products, baseName = 'Lowes', 
     throw new Error("No Lowe's template matched — upload the Item Template and/or the SOS Freight Analysis file.");
   }
 
+  const groups = lowesGroups(products);
+  const several = groups.length > 1;
+  // "Lowe's Item_Template_2026-07-07.xlsm" → "Lowe's Item_Template_2026-07-07 - Sinks.xlsm"
+  const nameFor = (tpl, group) => (several ? tpl.file_name.replace(/(\.[^.]+)?$/, (ext) => ` - ${group.label}${ext}`) : tpl.file_name);
+  const jobs = groups.flatMap((group) => [itemTpl, freightTpl].filter(Boolean).map((tpl) => ({ tpl, group })));
+
   // Each file has its own slice of the bar (filling 0–20%, writing 20–25%)
   // and says which file it is; the product files take the rest.
-  const n = (itemTpl ? 1 : 0) + (freightTpl ? 1 : 0);
+  const n = jobs.length;
   const slice = (i, from, to) => labelTask(
     task?.part(from + ((to - from) * i) / n, from + ((to - from) * (i + 1)) / n),
     n > 1 ? `File ${i + 1} of ${n}` : '',
   );
+  // A template filled for several kinds is downloaded once, and what the Freight
+  // files read (the Wayfair snapshot, the forecasts) is read once for them all.
+  const downloads = new Map();
+  let read = null;
+  const reads = (readTask) => (read ??= freightReads(products, readTask));
   const parts = [];
-  if (itemTpl) parts.push({ name: itemTpl.file_name, ...(await fillItemTemplate(itemTpl.storage_path, products, slice(0, 0, 0.2), { merchantEmail })) });
-  if (freightTpl) parts.push({ name: freightTpl.file_name, ...(await fillFreightTemplate(freightTpl.storage_path, products, slice(parts.length, 0, 0.2))) });
+  for (const [i, { tpl, group }] of jobs.entries()) {
+    const filled = tpl === itemTpl
+      ? await fillItemTemplate(tpl.storage_path, group.products, slice(i, 0, 0.2), { merchantEmail, downloads })
+      : await fillFreightTemplate(tpl.storage_path, group.products, slice(i, 0, 0.2), { downloads, reads });
+    parts.push({ name: nameFor(tpl, group), ...filled });
+  }
 
   const JSZip = await loadJSZip();
   const bundle = new JSZip();
@@ -772,6 +804,7 @@ export async function generateLowesSet(templates, products, baseName = 'Lowes', 
   return {
     count: products.length,
     files: parts.length,
+    groups: groups.map((g) => ({ key: g.key, label: g.label, count: g.products.length })),
     media: { ...downloaded, ...counts, noImages },
     forecast: parts.find((part) => part.forecast)?.forecast ?? null,
     offList: parts.flatMap((part) => part.offList ?? []),

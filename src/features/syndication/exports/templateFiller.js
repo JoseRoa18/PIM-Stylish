@@ -169,13 +169,20 @@ export function snap(value, validMap) {
 // Download a template from the `templates` bucket and open it as a zip.
 // `task` (optional src/lib/taskProgress reporter): the download is the first
 // half (Storage reports nothing, so it shows only once done), opening it the rest.
-export async function openTemplate(templateStoragePath, { task = null } = {}) {
+export async function openTemplate(templateStoragePath, { task = null, downloads = null } = {}) {
   const JSZip = await loadJSZip();
   task?.step('Downloading the template…');
-  const { data: blob, error } = await supabase.storage.from('templates').download(templateStoragePath);
-  if (error) throw new Error(`Failed to download template: ${error.message}`);
+  // `downloads` (a Map the caller keeps for one export) holds a template that is
+  // filled several times — a file per kind of product — so it is downloaded once.
+  const download = async () => {
+    const { data: blob, error } = await supabase.storage.from('templates').download(templateStoragePath);
+    if (error) throw new Error(`Failed to download template: ${error.message}`);
+    return blob.arrayBuffer();
+  };
+  if (downloads && !downloads.has(templateStoragePath)) downloads.set(templateStoragePath, download());
+  const bytes = await (downloads?.get(templateStoragePath) ?? download());
   task?.progress(0.5, 'Opening the template…');
-  const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+  const zip = await JSZip.loadAsync(bytes);
   const sharedFile = zip.file('xl/sharedStrings.xml');
   const shared = parseSharedStrings(sharedFile ? await sharedFile.async('string') : '');
   task?.progress(1);
