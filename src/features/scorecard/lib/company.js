@@ -23,7 +23,13 @@ import { BOARDS, MARKET_LABEL } from './boards';
 //              their people type since ShipStation left the ScoreCard (user,
 //              2026-11-17), so a tab's row is known by its name (ON_TIME_ROW);
 //   Inventory  units available and the share of products with stock per
-//              country, from the database's hourly snapshot.
+//              country, from the database's hourly snapshot;
+//   Launching  "% of project launching" (user, 2026-12-03: "y el % of project
+//              launching de Asana" — "Tareas hechas ÷ tareas"): of every task
+//              of the projects in the quarter's launching portfolio in Asana,
+//              the share completed when the week ended. scorecard-fill reads
+//              Asana and keeps it in the tab's own table (key launch_pct, with
+//              launch_done and launch_tasks); the block shows once it has a number.
 // A new company row is one more entry in buildCompanyView.
 //
 // Targets (user, 2026-11-12: "que permita hacer cambios para los goal"). One
@@ -43,6 +49,8 @@ export const COMPANY_BOARD = { key: COMPANY_KEY, label: 'Company' };
 export const COMPANY_AUTO_KEYS = ['map_pct', 'sales', 'returns_value'];
 /** The country's total of credit memos in the tab's own table (scorecard_company_values.key). */
 export const creditTotalKey = (market) => `credit_memos:${market}`;
+/** "% of project launching" in the tab's own table: the share, and the two counts it comes from. */
+export const LAUNCH_KEYS = { pct: 'launch_pct', done: 'launch_done', tasks: 'launch_tasks' };
 /**
  * …and the one it reads by its name: each marketplace tab's "On-Time Shipping %".
  * It was the PIM's (auto_key on_time_ship, from ShipStation's labels) until
@@ -205,6 +213,20 @@ export function buildCompanyView({ metrics, values, own, targets = [], health = 
     out.set(`${r.key}|${r.week_start}`, { value: Number(r.value), note: null, origin: 'auto', updated_at: r.updated_at });
   }
 
+  // ---- product launching: the quarter's launching projects in Asana ----
+  const launchRows = () => {
+    const mine = own.filter((r) => r.value != null && weeks.includes(r.week_start));
+    const shares = mine.filter((r) => r.key === LAUNCH_KEYS.pct);
+    if (!shares.length) return [];
+    for (const r of shares) out.set(`${LAUNCH_KEYS.pct}|${r.week_start}`, { value: Number(r.value), note: null, origin: 'auto', updated_at: r.updated_at });
+    // the counts behind the latest share, for the row's tooltip
+    const last = shares.map((r) => r.week_start).sort().at(-1);
+    const count = (key) => mine.find((r) => r.key === key && r.week_start === last)?.value;
+    const [done, tasks] = [count(LAUNCH_KEYS.done), count(LAUNCH_KEYS.tasks)];
+    const now = done != null && tasks != null ? ` Latest: ${Number(done).toLocaleString('en-US')} of ${Number(tasks).toLocaleString('en-US')} tasks.` : '';
+    return [withTarget({ id: LAUNCH_KEYS.pct, name: '% of project launching', unit: 'percent', auto_key: COMPANY_KEY, strong: true, hint: `Of every task of the projects in the quarter's launching portfolio in Asana, the share completed when the week ended (the week in progress: so far).${now}` })];
+  };
+
   const groups = [
     { key: 'map', label: 'MAP alignment — average of every marketplace', rows: averaged('map_pct', 'map', 'MAP %', 'The average of the MAP % of every marketplace tab') },
     { key: 'health', label: 'Listing Health — average of every store and marketplace', rows: healthRows() },
@@ -212,6 +234,7 @@ export function buildCompanyView({ metrics, values, own, targets = [], health = 
     ...MARKETS.map((mk) => ({ key: `credit_${mk}`, label: `Credit memos — ${MARKET_LABEL[mk]} (${CURRENCY[mk]})`, rows: creditGroup(mk) })),
     { key: 'shipping', label: 'On-time shipping — average of every marketplace', rows: averaged(ON_TIME_ROW.role, 'on_time', 'On-time shipping', 'The average of the on-time shipping % typed on every marketplace tab') },
     { key: 'stock', label: 'Inventory available', rows: stockRows },
+    { key: 'launching', label: 'Product launching — Asana', rows: launchRows() },
   ].filter((g) => g.rows.length);
   return { groups, values: out };
 }

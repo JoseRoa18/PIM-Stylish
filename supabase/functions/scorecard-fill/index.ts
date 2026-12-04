@@ -35,7 +35,9 @@
 // scorecard_daily_values): the last `days` Eastern days, today included — 14
 // unless asked, 3 in a `running: "only"` call — always replaced, since those
 // rows are the PIM's; `daily: "only"` works out nothing else, `daily: false`
-// leaves them out.
+// leaves them out. The same runs keep two numbers of the Company tab's own
+// table (scorecard_company_values): each country's credit memos, and the
+// "% of project launching", read from Asana by _shared/scorecardAsana.ts.
 //
 // Body: { mode: "fill" | "preview", boards?: string[], backfill?: number, refresh?: number, running?: true | "only", daily?: "only" | false, days?: number }
 //   running  — also the column of the week now running (its numbers so far,
@@ -51,7 +53,8 @@
 //   preview  — the same numbers, nothing written, plus `diagnostics`.
 // Caller: cron (x-cron-secret, daily), the service-role key, or an admin /
 // editor (the page's "Refresh PIM numbers").
-// Secrets: ODOO_URL, ODOO_DB, ODOO_USER, ODOO_API_KEY, WIX_API_KEY, CRON_SECRET.
+// Secrets: ODOO_URL, ODOO_DB, ODOO_USER, ODOO_API_KEY, WIX_API_KEY, CRON_SECRET,
+// and ASANA_ACCESS_TOKEN (read only; without it the launching % is left as it is).
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { isServiceRole } from "../_shared/serviceRole.ts";
@@ -61,6 +64,7 @@ import { promoWindow, windowContains, prevPeriod, periodOfDay, PROMO_DATE_COLUMN
 import { alignTargets, createPriceAlignment } from "../_shared/priceAlignmentReport.js";
 import { createScorecardLive, LIVE_KEYS } from "../_shared/scorecardLive.js";
 import { OPS_BOARD, OPS_KEYS, OPS_DAILY_BOARD, OPS_DAILY_KEYS, operationsValues, operationsDailyValues, companyCreditMemos } from "../_shared/scorecardOperations.ts";
+import { companyLaunching } from "../_shared/scorecardAsana.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -1255,6 +1259,8 @@ Deno.serve(async (req) => {
       }
       // The Company tab's credit memos (user, 2026-12-03): each country's total, with this board's runs.
       if (!dailyOnly) company = await companyCreditMemos({ odoo, loop, tools });
+      // …and its "% of project launching" (user, 2026-12-03): the quarter's launching portfolio in Asana, read only.
+      if (!dailyOnly) company.push(...await companyLaunching({ admin, loop, today, tools, diag }));
       if (wantsDaily) {
         const { data: dayRows, error: dErr } = await admin.from("scorecard_metrics").select("id, market, name, auto_key").eq("board", OPS_DAILY_BOARD).in("auto_key", OPS_DAILY_KEYS).eq("archived", false);
         if (dErr) throw dErr;
