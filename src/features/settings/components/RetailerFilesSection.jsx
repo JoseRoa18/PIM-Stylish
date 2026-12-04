@@ -5,9 +5,10 @@ import { stockAge } from '@/features/pricing/api/inventory';
 import { startTask } from '@/lib/taskProgress';
 
 // The retailers' product files (user, 2026-12-03: "link fijo que se actualiza
-// solo"): one Excel per country, written again every night at a link that
-// never changes. This section is where the links are taken from, and where
-// the files can be written again without waiting for the night.
+// solo"): one Excel per country at a link that never changes, written again
+// minutes after a product, its images or its documents change (user,
+// 2026-12-04) and every night. This section is where the links are taken from,
+// and where the files can be written again at once.
 
 const BUTTON = 'inline-flex items-center gap-2 px-4 py-2 rounded-full border border-outline-variant text-label-md text-on-surface hover:bg-surface-container-low transition-colors disabled:opacity-40';
 const SMALL_BUTTON = 'inline-flex items-center gap-2 px-3 py-1.5 rounded-full border border-outline-variant text-label-md text-on-surface hover:bg-surface-container-low transition-colors';
@@ -121,7 +122,7 @@ export default function RetailerFilesSection() {
         <div>
           <h2 className="text-title-md text-on-surface font-semibold">Retailer files</h2>
           <p className="text-body-sm text-on-surface-variant mt-0.5 max-w-xl">
-            An Excel with our products for the retailers that list them, one per country. The PIM writes both again every night, and a file’s link never changes: whoever has it always downloads the data as it is in the PIM. A file holds the products that are Ready to Sell and have a MAP in that currency — what each one is, its MSRP and MAP, specifications, measures, shipping box, warranty, texts, and links to its images, documents and videos. No costs, so a link can be given to any retailer.
+            An Excel with our products for the retailers that list them, one per country. They follow the PIM by themselves: a few minutes after a product, its images or its documents change, the files are written again. A file’s link never changes: whoever has it always downloads the data as it is in the PIM. A file holds the products that are Ready to Sell and have a MAP in that currency — what each one is, its MSRP and MAP, specifications, measures, shipping box, warranty, texts, and links to its images, documents and videos. No costs, so a link can be given to any retailer.
           </p>
         </div>
       </div>

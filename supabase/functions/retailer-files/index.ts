@@ -14,10 +14,27 @@
 // the PIM Excel's own writer, _shared/sectionedXlsx.js.
 //
 // Who calls it, once per country:
+//   - the crons `retailer-files-live-ca` and `-us` ({ cron: true, market,
+//     ifChanged: true }), every 5 minutes: a file follows the PIM (user,
+//     2026-12-04: "cada vez que se aplica un cambio en PIM, que de una vez esa
+//     información se actualice allí también"). See "Following the PIM" below;
 //   - the crons `retailer-files-nightly-ca` and `-us` ({ cron: true, market }),
-//     once a night, two minutes apart;
+//     once a night, two minutes apart: the file is written whatever changed;
 //   - Settings → Retailer files → "Update the files now" — a signed-in admin
 //     or editor.
+//
+// Following the PIM. The database counts every change to a product or to its
+// media (app_settings 'retailer_files_changed' = { n, at }, kept by triggers:
+// migration 20261204_retailer_files_live.sql). A call with `ifChanged`:
+//   - ends after one small read when the file already covers that count;
+//   - waits for the next call while the last change is under 45 seconds old
+//     (an import, several uploads in a row: one write once they settle);
+//   - else reads the PIM and builds the sheets — and writes the file only when
+//     what the sheets hold differs from the file in the bucket (`hash`). A
+//     change that shows in no file (a product that is not Ready to Sell, a
+//     field no sheet has) rewrites nothing.
+// Either way the file notes the count it covers (`change`), read BEFORE the
+// products: a change that lands while a file is built is taken by the next call.
 //
 // One country a call: both in one run went past the function's resources (the
 // first real run, 2026-12-03, wrote Canada's file and was cut on the USA's).
@@ -26,8 +43,9 @@
 // under half of the products the file held, changes nothing and says why.
 //
 // Auth: x-cron-secret, a service-role bearer, or a signed-in admin / editor.
-// Body: { market: "ca" | "us", dryRun?: true } — a dry run builds the
-// workbook and writes nothing (no file, no report).
+// Body: { market: "ca" | "us", ifChanged?: true, dryRun?: true, force?: true }
+// — a dry run builds the workbook and writes nothing (no file, no report);
+// `force` replaces a file even by one with under half its products.
 // The last run is app_settings 'retailer_files'.
 //
 // Shared files to upload with it: _shared/serviceRole.ts,
@@ -52,6 +70,10 @@ const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
 
 const SETTING = "retailer_files";
+// The count of changes to products and their media, kept by the database.
+const CHANGED = "retailer_files_changed";
+// A change this recent may be one of a series: the file waits for the next call.
+const SETTLE_MS = 45_000;
 const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 // How long a browser may keep its copy of a file before asking again.
 const CACHE_SECONDS = "300";
@@ -114,9 +136,25 @@ type FileReport = {
   sheets?: Array<{ name: string; products: number; columns: number }>;
   noPrice?: string[];
   at?: string; // when the file now in the bucket was written
+  hash?: string; // what its sheets hold, to tell a change that shows in the file from one that does not
+  change?: number; // the count of changes to the PIM this file covers
   error?: string; // why this run did not replace it
 };
 type Report = { at: string; by: string; ok: boolean; files: Partial<Record<Market, FileReport>> };
+type Change = { n?: number; at?: string } | null;
+
+/** The last run and the database's count of changes, in one read. */
+async function readState(): Promise<{ previous: Report | null; change: Change }> {
+  const rows = await restGet<Array<{ key: string; value: unknown }>>(`app_settings?select=key,value&key=in.(${SETTING},${CHANGED})`);
+  const of = (key: string) => rows.find((r) => r.key === key)?.value ?? null;
+  return { previous: of(SETTING) as Report | null, change: of(CHANGED) as Change };
+}
+
+/** What a file's product sheets hold, as one short text: the same rows give the same text. */
+async function contentHash(pages: unknown): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(pages)));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
@@ -129,7 +167,17 @@ Deno.serve(async (req) => {
     const market = String(body.market ?? "") as Market;
     if (!RETAILER_MARKETS[market]) return json({ error: 'Say which file: "market" is "ca" or "us".' }, 400);
 
-    const previous = (await restGet<Array<{ value: Report | null }>>(`app_settings?select=value&key=eq.${SETTING}`))[0]?.value ?? null;
+    const ifChanged = body.ifChanged === true;
+
+    // The count is read before the products: what changes meanwhile is the next call's.
+    const { previous, change } = await readState();
+    const changeNo = Number(change?.n) || 0;
+    const held = previous?.files?.[market];
+    if (ifChanged) {
+      if (held?.at && Number(held.change ?? -1) >= changeNo) return json({ ok: true, market, outcome: "unchanged", change: changeNo });
+      const age = change?.at ? Date.now() - Date.parse(change.at) : Infinity;
+      if (age < SETTLE_MS) return json({ ok: true, market, outcome: "waiting", change: changeNo });
+    }
 
     // The products and everything linked to them, read whole.
     const products = await restAll<Record<string, unknown>>(
@@ -144,12 +192,14 @@ Deno.serve(async (req) => {
 
     const now = new Date();
     const storage = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false } }).storage.from(RETAILER_BUCKET);
-    const files: Partial<Record<Market, FileReport>> = { ...(previous?.files ?? {}) };
+    let mine: FileReport;
     let written = false;
+    // "written": the file was replaced · "same": its sheets hold what the file
+    // in the bucket holds, so it stays · "kept": this run could not replace it.
+    let outcome: "written" | "same" | "kept" = "kept";
 
     {
       const m = RETAILER_MARKETS[market];
-      const held = previous?.files?.[market];
       const base: FileReport = { file: m.file, link: retailerLink(market) };
       // What stays in the bucket when this run cannot replace it.
       const keep = (error: string): FileReport => ({ ...base, ...(held ?? {}), error });
@@ -159,37 +209,52 @@ Deno.serve(async (req) => {
         if (held?.products && book.products < held.products / 2 && body.force !== true) {
           throw new Error(`Only ${book.products} products were read where the file holds ${held.products}, so the one before stays.`);
         }
-        const bytes = await buildWorkbook(JSZip, book.sheets, { output: "uint8array" }) as Uint8Array;
-        const report: FileReport = {
-          ...base,
-          products: book.products,
-          bytes: bytes.length,
-          sheets: book.bySheet,
-          noPrice: book.leftOut.noPrice,
-          at: now.toISOString(),
-        };
-        if (!dryRun) {
-          const { error } = await storage.upload(m.file, bytes, { contentType: XLSX, upsert: true, cacheControl: CACHE_SECONDS });
-          if (error) throw new Error(`The file could not be saved: ${error.message}`);
-          written = true;
+        // Every sheet but "About this file", which says the day it was written.
+        const hash = await contentHash(book.sheets.slice(1));
+        if (ifChanged && held?.at && held.hash === hash) {
+          // The change shows in no sheet: the file in the bucket is already right.
+          const { error: _settled, ...rest } = held;
+          mine = { ...rest, change: changeNo };
+          outcome = "same";
+        } else {
+          const bytes = await buildWorkbook(JSZip, book.sheets, { output: "uint8array" }) as Uint8Array;
+          const report: FileReport = {
+            ...base,
+            products: book.products,
+            bytes: bytes.length,
+            sheets: book.bySheet,
+            noPrice: book.leftOut.noPrice,
+            at: now.toISOString(),
+            hash,
+            change: changeNo,
+          };
+          if (!dryRun) {
+            const { error } = await storage.upload(m.file, bytes, { contentType: XLSX, upsert: true, cacheControl: CACHE_SECONDS });
+            if (error) throw new Error(`The file could not be saved: ${error.message}`);
+            written = true;
+          }
+          mine = report;
+          outcome = "written";
         }
-        files[market] = report;
       } catch (err) {
-        files[market] = keep((err as Error).message.slice(0, 300));
+        mine = keep((err as Error).message.slice(0, 300));
       }
     }
 
-    const report: Report = {
-      at: now.toISOString(),
-      by: actor.kind === "user" ? (actor.email ?? "a person") : actor.kind,
-      ok: (Object.keys(RETAILER_MARKETS) as Market[]).every((m) => !files[m]?.error),
-      files,
-    };
-    if (dryRun) return json({ ...report, dryRun: true });
+    // The two countries share one report: the other one's entry is read again
+    // right before the write, so a run of its own that ended meanwhile is kept.
+    const latest = dryRun ? previous : (await readState()).previous;
+    const files: Partial<Record<Market, FileReport>> = { ...(latest?.files ?? {}), [market]: mine };
+    const ok = (Object.keys(RETAILER_MARKETS) as Market[]).every((m) => !files[m]?.error);
+    // A file that stays is no new run: the report keeps who wrote the files last, and when.
+    const report: Report = outcome === "same" && latest
+      ? { ...latest, ok, files }
+      : { at: now.toISOString(), by: actor.kind === "user" ? (actor.email ?? "a person") : actor.kind, ok, files };
+    if (dryRun) return json({ ...report, dryRun: true, outcome });
 
-    await restWrite("POST", "app_settings?on_conflict=key", { key: SETTING, value: report, updated_at: report.at }, "resolution=merge-duplicates,return=minimal");
+    await restWrite("POST", "app_settings?on_conflict=key", { key: SETTING, value: report, updated_at: now.toISOString() }, "resolution=merge-duplicates,return=minimal");
 
-    // The nightly run says nothing in the Activity Log; a person's own does.
+    // The crons' runs say nothing in the Activity Log; a person's own does.
     if (actor.kind === "user" && written) {
       await restWrite("POST", "audit_log", {
         actor_id: actor.id,
@@ -203,7 +268,7 @@ Deno.serve(async (req) => {
         metadata: { market, file: files[market]?.file, products: files[market]?.products, bytes: files[market]?.bytes },
       }).catch((err) => console.error("[retailer-files] activity log failed:", (err as Error).message));
     }
-    return json(report);
+    return json({ ...report, outcome });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error("[retailer-files] FAILED:", message);

@@ -3,10 +3,10 @@
  * retailers small para que listen nuestros productos", kept in step with the
  * PIM by itself — "link fijo que se actualiza solo").
  *
- * One workbook per country, written every night by the edge function
- * `retailer-files` and kept at an address that never changes
- * (RETAILER_LINK_BASE/<file>): a retailer downloads the same link whenever it
- * wants and always gets the PIM as it is that day.
+ * One workbook per country, written by the edge function `retailer-files`
+ * minutes after a product or its media change (and every night), and kept at an
+ * address that never changes (RETAILER_LINK_BASE/<file>): a retailer downloads
+ * the same link whenever it wants and always gets the PIM as it is.
  *
  * What a file holds (the user's choices of that day):
  *   - only MAP and MSRP, in the country's currency — never a cost, so the link
@@ -393,7 +393,7 @@ export function retailerWorkbook({ products, mediaBySku = new Map(), market, gen
         headers: ['', 'What to know'],
         formats: ['topic', 'wrap'],
         rows: [
-          ['Latest version', `This file is replaced every night with the current product data. The latest one is always at ${retailerLink(market)}`],
+          ['Latest version', `This file is kept up to date with our product data: it is replaced whenever a product changes. The latest one is always at ${retailerLink(market)}`],
           ['Products', `${members.length} products available for sale in ${m.place}, one row each, on a sheet per kind of product.`],
           ['Prices', `MSRP is the suggested retail price and MAP the minimum advertised price, both in ${m.currency}.`],
           ['Measures', 'Lengths are in inches and weights in pounds.'],

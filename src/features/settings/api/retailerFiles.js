@@ -4,8 +4,9 @@ import { RETAILER_MARKETS, retailerLink } from '../../../../supabase/functions/_
 
 /**
  * The retailers' product files (user, 2026-12-03): one Excel per country that
- * the edge function `retailer-files` writes again every night at an address
- * that never changes. What a file holds is the function's own rule
+ * the edge function `retailer-files` writes again minutes after a product or
+ * its media change, and every night, at an address that never changes. What a
+ * file holds is the function's own rule
  * (supabase/functions/_shared/retailerSheet.js); this module reads the last
  * run and asks for one now.
  */
