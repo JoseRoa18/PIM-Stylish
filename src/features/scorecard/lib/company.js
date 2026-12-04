@@ -5,6 +5,11 @@ import { BOARDS, MARKET_LABEL } from './boards';
 // marketplace tabs already hold — nothing is measured twice:
 //   MAP        the average of every marketplace's MAP % ("el average de todos
 //              los MK %"), company-wide and per country;
+//   Listing    Listing Health's own scores (user, 2026-12-03: "en company
+//   Health     también debemos agregarle el listing health"): the average of
+//              every store and marketplace it scores — company, Canada, USA —
+//              and the PIM's own product data score, each week's last reading
+//              of the daily snapshot (kpi_snapshots), never scored again here;
 //   Sales      each marketplace's weekly sales, the country's total, its
 //              target and the total against it. Canada in CAD, the USA in
 //              USD — never added together;
@@ -50,6 +55,7 @@ export const ON_TIME_ROW = { role: 'on_time_ship', name: 'On-Time Shipping %', l
 const MARKETS = ['ca', 'us'];
 const CURRENCY = { ca: 'CAD', us: 'USD' };
 const average = (numbers) => (numbers.length ? numbers.reduce((a, b) => a + b, 0) / numbers.length : null);
+const daysBefore = (day, n) => new Date(Date.parse(`${day}T00:00:00Z`) - n * 86400000).toISOString().slice(0, 10);
 const latest = (rows) => rows.reduce((at, r) => (r?.updated_at > (at ?? '') ? r.updated_at : at), null);
 
 /**
@@ -59,10 +65,11 @@ const latest = (rows) => rows.reduce((at, r) => (r?.updated_at > (at ?? '') ? r.
  * @param {Map}      values   their values, keyed `${metric_id}|${week}` (listValues)
  * @param {object[]} own      scorecard_company_values rows ({ key, week_start, value, origin, updated_at }), every week up to the last shown
  * @param {object[]} targets  scorecard_company_targets rows ({ key, goal, goal_op, updated_at })
+ * @param {object}   health   Listing Health's daily snapshot: { rows: [{ snapshot_date, scope 'channel' | 'pim', key, avg, taken_at }], channels: [{ key, name, market }] }
  * @param {string[]} weeks    the shown columns (Sundays)
  * @returns {{ groups: { key, label, rows }[], values: Map }}
  */
-export function buildCompanyView({ metrics, values, own, targets = [], weeks }) {
+export function buildCompanyView({ metrics, values, own, targets = [], health = null, weeks }) {
   const out = new Map();
   // A row the tab works out, with its target: the one set here, else the one it is born with.
   const targetOf = new Map(targets.map((t) => [t.key, t]));
@@ -91,6 +98,40 @@ export function buildCompanyView({ metrics, values, own, targets = [], weeks }) 
       put(s.id, w, average(cells.map((r) => Number(r.value))), cells);
     }
     return scopes.map((s) => withTarget({ id: s.id, name: s.name, unit: 'percent', auto_key: COMPANY_KEY, strong: s.strong, hint: `${hint} (${s.list.length} marketplace tabs)` }));
+  };
+
+  // ---- Listing Health: the scores of its own daily snapshot, averaged ----
+  // A column holds the week before it, so it takes the last snapshot of those
+  // seven days (the week in progress: the latest so far). A score is 0–100;
+  // here it is a percent like the tab's other averages.
+  const healthRows = () => {
+    const channels = health?.channels ?? [];
+    const marketOf = new Map(channels.map((c) => [c.key, c.market]));
+    const byDay = new Map();
+    for (const r of health?.rows ?? []) {
+      if (r.avg == null || !Number.isFinite(Number(r.avg))) continue;
+      if (!byDay.has(r.snapshot_date)) byDay.set(r.snapshot_date, []);
+      byDay.get(r.snapshot_date).push({ ...r, updated_at: r.taken_at });
+    }
+    if (!byDay.size) return [];
+    const days = [...byDay.keys()].sort().reverse();
+    const scopes = [
+      { id: 'health:all', name: 'Listing Health — company', strong: true, has: (r) => r.scope === 'channel' && marketOf.has(r.key), hint: `The average of the Listing Health score of every store and marketplace it scores (${channels.length} today)` },
+      ...MARKETS.map((mk) => {
+        const names = channels.filter((c) => c.market === mk).map((c) => c.name);
+        return { id: `health:${mk}`, name: `Listing Health — ${MARKET_LABEL[mk]}`, has: (r) => r.scope === 'channel' && marketOf.get(r.key) === mk, hint: `The average of the Listing Health score of the stores and marketplaces of ${MARKET_LABEL[mk]} (${names.join(', ')})` };
+      }),
+      { id: 'health:pim', name: 'PIM — product data', has: (r) => r.scope === 'pim', hint: "The PIM's own score: how complete each product's data is, averaged over the catalog (Listing Health → PIM)" },
+    ];
+    for (const w of weeks) {
+      const day = days.find((d) => d < w && d >= daysBefore(w, 7));
+      if (!day) continue;
+      for (const s of scopes) {
+        const cells = byDay.get(day).filter(s.has);
+        put(s.id, w, cells.length ? average(cells.map((r) => Number(r.avg))) / 100 : null, cells);
+      }
+    }
+    return scopes.map((s) => withTarget({ id: s.id, name: s.name, unit: 'percent', auto_key: COMPANY_KEY, strong: s.strong, hint: `${s.hint}. Each week: its last reading.` }));
   };
 
   // ---- sales: each marketplace, the country's total against its target ----
@@ -166,6 +207,7 @@ export function buildCompanyView({ metrics, values, own, targets = [], weeks }) 
 
   const groups = [
     { key: 'map', label: 'MAP alignment — average of every marketplace', rows: averaged('map_pct', 'map', 'MAP %', 'The average of the MAP % of every marketplace tab') },
+    { key: 'health', label: 'Listing Health — average of every store and marketplace', rows: healthRows() },
     ...MARKETS.map((mk) => ({ key: `sales_${mk}`, label: `Sales — ${MARKET_LABEL[mk]} (${CURRENCY[mk]})`, rows: salesGroup(mk) })),
     ...MARKETS.map((mk) => ({ key: `credit_${mk}`, label: `Credit memos — ${MARKET_LABEL[mk]} (${CURRENCY[mk]})`, rows: creditGroup(mk) })),
     { key: 'shipping', label: 'On-time shipping — average of every marketplace', rows: averaged(ON_TIME_ROW.role, 'on_time', 'On-time shipping', 'The average of the on-time shipping % typed on every marketplace tab') },
